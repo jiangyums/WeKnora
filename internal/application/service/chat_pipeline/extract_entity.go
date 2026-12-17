@@ -11,6 +11,7 @@ import (
 
 	"github.com/Tencent/WeKnora/internal/config"
 	"github.com/Tencent/WeKnora/internal/logger"
+	"github.com/Tencent/WeKnora/internal/models/api"
 	"github.com/Tencent/WeKnora/internal/models/chat"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
@@ -185,7 +186,7 @@ func NewExtractor(
 			// NIM, where reasoning_effort defaults to "max") ReasoningLow is
 			// the only way to stop the model from spending the whole output
 			// budget on reasoning_content and returning an empty content.
-			ReasoningEffort: chat.ReasoningLow,
+			ReasoningEffort: api.ReasoningLow,
 			Thinking:        &think,
 		},
 	}
