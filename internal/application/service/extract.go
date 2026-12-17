@@ -24,6 +24,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"github.com/google/uuid"
 	"github.com/hibiken/asynq"
+	"github.com/redis/go-redis/v9"
 )
 
 const (
@@ -193,6 +194,9 @@ type ChunkExtractService struct {
 	// parent attempt's postprocess stage so the trace viewer shows real
 	// per-chunk graph extraction time rather than the upstream's enqueue.
 	spanTracker SpanTracker
+	// rateGate is the Redis-backed circuit breaker shared by every graph
+	// extraction worker (see graph_rate_gate.go). Nil fails open.
+	rateGate *graphExtractGate
 }
 
 // NewChunkExtractService creates a new chunk extract service
@@ -204,7 +208,8 @@ func NewChunkExtractService(
 	chunkRepo interfaces.ChunkRepository,
 	graphEngine interfaces.RetrieveGraphRepository,
 	spanTracker SpanTracker,
-) interfaces.ChunkExtractTaskHandler {
+	rdb *redis.Client,
+) *ChunkExtractService {
 	return &ChunkExtractService{
 		template:          config.ExtractManager.ExtractGraph,
 		modelService:      modelService,
@@ -213,6 +218,7 @@ func NewChunkExtractService(
 		chunkRepo:         chunkRepo,
 		graphEngine:       graphEngine,
 		spanTracker:       spanTracker,
+		rateGate:          newGraphExtractGate(rdb),
 	}
 }
 
@@ -370,6 +376,14 @@ func (s *ChunkExtractService) Handle(ctx context.Context, t *asynq.Task) error {
 		},
 	}
 	extractor := chatpipeline.NewExtractor(chatModel, template)
+	// Circuit breaker: while the upstream model is rate limiting, release the
+	// task back to the queue with a retry delay tied to the shared cooldown
+	// instead of letting every worker keep hammering the endpoint.
+	if wait := s.rateGate.remaining(ctx); wait > 0 {
+		handleErr = s.rateGate.deferError("graph extraction paused by rate-limit gate", wait)
+		graphOut["skipped"] = "rate_limit_gate"
+		return handleErr
+	}
 	graph, err := extractor.Extract(ctx, chunk.Content)
 	if errors.Is(err, chatpipeline.ErrModelDeclined) {
 		// The model answered in prose (e.g. declined a table-of-contents
@@ -380,9 +394,14 @@ func (s *ChunkExtractService) Handle(ctx context.Context, t *asynq.Task) error {
 		return nil
 	}
 	if err != nil {
+		if isLikelyRateLimitError(err) {
+			handleErr = s.rateGate.trippedError(ctx, err)
+			return handleErr
+		}
 		handleErr = err
 		return err
 	}
+	s.rateGate.reset(ctx)
 
 	chunk, err = s.chunkRepo.GetChunkByID(ctx, p.TenantID, p.ChunkID)
 	if errors.Is(err, repository.ErrChunkNotFound) {

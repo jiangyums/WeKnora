@@ -182,6 +182,14 @@ func asynqRetryDelayFunc(n int, e error, t *asynq.Task) time.Duration {
 	if errors.Is(e, service.ErrWikiIngestConcurrent) {
 		return wikiIngestRetryDelay
 	}
+	// Graph extraction tasks held back (or tripped) by the rate-limit gate
+	// carry how long the shared cooldown lasts; retry them after it rather
+	// than asynq's default 10s, 20s... schedule, which would wake thousands
+	// of tasks while the upstream model is still rejecting requests.
+	var gateErr *service.GraphRateLimitedError
+	if errors.As(e, &gateErr) && gateErr.RetryAfter > 0 {
+		return gateErr.RetryAfter
+	}
 	return asynq.DefaultRetryDelayFunc(n, e, t)
 }
 

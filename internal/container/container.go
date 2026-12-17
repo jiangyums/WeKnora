@@ -312,7 +312,19 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	must(container.Provide(service.NewWeKnoraCloudService))
 
 	// Extract services - register individual extracters with names
-	must(container.Provide(service.NewChunkExtractService, dig.Name("chunkExtractor")))
+	must(container.Provide(func(
+		cfg *config.Config,
+		modelService interfaces.ModelService,
+		knowledgeBaseRepo interfaces.KnowledgeBaseRepository,
+		knowledgeRepo interfaces.KnowledgeRepository,
+		chunkRepo interfaces.ChunkRepository,
+		graphEngine interfaces.RetrieveGraphRepository,
+		spanTracker service.SpanTracker,
+		rdb *redis.Client,
+	) interfaces.ChunkExtractTaskHandler {
+		return service.NewChunkExtractService(cfg, modelService, knowledgeBaseRepo, knowledgeRepo,
+			chunkRepo, graphEngine, spanTracker, rdb)
+	}, dig.Name("chunkExtractor")))
 	must(container.Provide(service.NewDataTableSummaryService, dig.Name("dataTableSummary")))
 	must(container.Provide(service.NewImageMultimodalService, dig.Name("imageMultimodal")))
 	must(container.Provide(service.NewKnowledgePostProcessService, dig.Name("knowledgePostProcess")))
