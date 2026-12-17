@@ -228,6 +228,9 @@ type KnowledgeService interface {
 	ProcessKnowledgeListReparse(ctx context.Context, t *asynq.Task) error
 	// ProcessKnowledgeListReembed handles Asynq knowledge list re-embed tasks
 	ProcessKnowledgeListReembed(ctx context.Context, t *asynq.Task) error
+	// ProcessKnowledgeListGraphBackfill handles Asynq knowledge list graph
+	// backfill tasks (graph extraction over stored chunks, no re-parse).
+	ProcessKnowledgeListGraphBackfill(ctx context.Context, t *asynq.Task) error
 	// GetKBCloneProgress retrieves the progress of a knowledge base clone task
 	GetKBCloneProgress(ctx context.Context, taskID string) (*types.KBCloneProgress, error)
 	// SaveKBCloneProgress saves the progress of a knowledge base clone task

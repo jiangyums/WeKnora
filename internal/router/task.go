@@ -42,7 +42,7 @@ type AsynqTaskParams struct {
 	KnowledgeBaseService interfaces.KnowledgeBaseService
 	TagService           interfaces.KnowledgeTagService
 	DataSourceService    interfaces.DataSourceService
-	ChunkExtractor       interfaces.TaskHandler `name:"chunkExtractor"`
+	ChunkExtractor       interfaces.ChunkExtractTaskHandler `name:"chunkExtractor"`
 	DataTableSummary     interfaces.TaskHandler `name:"dataTableSummary"`
 	ImageMultimodal      interfaces.TaskHandler `name:"imageMultimodal"`
 	KnowledgePostProcess interfaces.TaskHandler `name:"knowledgePostProcess"`
@@ -381,6 +381,7 @@ func RunAsynqServer(params AsynqTaskParams) (*asynq.ServeMux, error) {
 
 	// Register extract handlers - router will dispatch to appropriate handler
 	mux.HandleFunc(types.TypeChunkExtract, params.ChunkExtractor.Handle)
+	mux.HandleFunc(types.TypeChunkExtractBatch, params.ChunkExtractor.ProcessChunkBatchExtract)
 	mux.HandleFunc(types.TypeDataTableSummary, params.DataTableSummary.Handle)
 
 	// Register document processing handler
@@ -411,6 +412,7 @@ func RunAsynqServer(params AsynqTaskParams) (*asynq.ServeMux, error) {
 	// Register knowledge list reparse handler
 	mux.HandleFunc(types.TypeKnowledgeListReparse, params.KnowledgeService.ProcessKnowledgeListReparse)
 	mux.HandleFunc(types.TypeKnowledgeListReembed, params.KnowledgeService.ProcessKnowledgeListReembed)
+	mux.HandleFunc(types.TypeKnowledgeListGraphBackfill, params.KnowledgeService.ProcessKnowledgeListGraphBackfill)
 
 	// Register index delete handler
 	mux.HandleFunc(types.TypeIndexDelete, params.TagService.ProcessIndexDelete)

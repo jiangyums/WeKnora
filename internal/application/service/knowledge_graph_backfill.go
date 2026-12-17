@@ -1,0 +1,292 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/hibiken/asynq"
+
+	"github.com/Tencent/WeKnora/internal/application/repository"
+	"github.com/Tencent/WeKnora/internal/application/service/chat_pipeline"
+	"github.com/Tencent/WeKnora/internal/logger"
+	"github.com/Tencent/WeKnora/internal/tracing/langfuse"
+	"github.com/Tencent/WeKnora/internal/types"
+	"github.com/Tencent/WeKnora/internal/types/interfaces"
+	secutils "github.com/Tencent/WeKnora/internal/utils"
+)
+
+const graphBackfillBatchSize = 10
+
+// ProcessKnowledgeListGraphBackfill fans the stored chunks of a knowledge
+// list out to the graph queue in BATCHES: one chunk:extract_batch task
+// carries graphBackfillBatchSize chunks, so a document parsed before the
+// graph feature joins the knowledge graph with ~len(chunks)/10 LLM calls
+// instead of one call per chunk. Chunks, questions, summaries, wiki pages
+// and index entries are left exactly as they are.
+func (s *knowledgeService) ProcessKnowledgeListGraphBackfill(ctx context.Context, t *asynq.Task) error {
+	var payload types.KnowledgeListGraphBackfillPayload
+	if err := json.Unmarshal(t.Payload(), &payload); err != nil {
+		logger.Errorf(ctx, "Failed to unmarshal knowledge list graph backfill payload: %v", err)
+		return err
+	}
+	ctx = payload.Initiator.Apply(ctx)
+
+	ctx, ids, err := s.reparseTaskScope(ctx, types.KnowledgeListReparsePayload{
+		KnowledgeBaseID: payload.KnowledgeBaseID,
+		TenantID:        payload.TenantID,
+		KnowledgeIDs:    payload.KnowledgeIDs,
+	})
+	if err != nil || len(ids) == 0 {
+		return err
+	}
+
+	failures := make([]error, 0)
+	for _, id := range ids {
+		if err := s.backfillKnowledgeGraph(ctx, id); err != nil {
+			failures = append(failures, fmt.Errorf("knowledge %s: %w", secutils.SanitizeForLog(id), err))
+		}
+	}
+	logger.Infof(ctx, "Knowledge list graph backfill finished: %d knowledge, %d failed", len(ids), len(failures))
+	return errors.Join(failures...)
+}
+
+// backfillKnowledgeGraph groups the document's extractable chunks into batch
+// tasks. The attempt must be the document's current one: the batch handler
+// skips payloads superseded by a newer parse attempt.
+func (s *knowledgeService) backfillKnowledgeGraph(ctx context.Context, knowledgeID string) error {
+	tenantID := types.MustTenantIDFromContext(ctx)
+	if strings.ToLower(os.Getenv("NEO4J_ENABLE")) != "true" {
+		return fmt.Errorf("NEO4J is not enabled; enable it before running a graph backfill")
+	}
+	knowledge, err := s.repo.GetKnowledgeByID(ctx, tenantID, knowledgeID)
+	if err != nil {
+		return err
+	}
+	if knowledge.ParseStatus != types.ParseStatusCompleted &&
+		knowledge.ParseStatus != types.ParseStatusFinalizing {
+		logger.Infof(ctx, "Skipping graph backfill of knowledge %s in parse status %s",
+			knowledge.ID, knowledge.ParseStatus)
+		return nil
+	}
+	kb, err := s.kbService.GetKnowledgeBaseByID(ctx, knowledge.KnowledgeBaseID)
+	if err != nil {
+		return err
+	}
+	if !kb.IsGraphEnabled() {
+		return fmt.Errorf("graph extraction is not enabled for knowledge base %s", knowledge.KnowledgeBaseID)
+	}
+	modelID := kb.SummaryModelID
+	if modelID == "" {
+		return fmt.Errorf("knowledge base %s has no summary model to drive graph extraction", kb.ID)
+	}
+	// Same chunk-type selection the wiki pipeline uses: the prose lives on
+	// text chunks and, for scanned documents, on image_ocr children.
+	chunks, err := s.chunkRepo.ListChunksByKnowledgeIDAndTypes(
+		ctx, tenantID, knowledge.ID, []types.ChunkType{
+			types.ChunkTypeText, types.ChunkTypeImageOCR,
+		})
+	if err != nil {
+		return err
+	}
+	selected := selectGraphChunks(chunks)
+	if len(selected) == 0 {
+		logger.Infof(ctx, "Graph backfill: knowledge %s has no chunks with extractable text", knowledge.ID)
+		return nil
+	}
+	attempt := s.tracker().LatestAttempt(ctx, knowledgeID)
+
+	batches := (len(selected) + graphBackfillBatchSize - 1) / graphBackfillBatchSize
+	enqueued := 0
+	var enqueueErrs []error
+	for b := 0; b < batches; b++ {
+		lo := b * graphBackfillBatchSize
+		hi := lo + graphBackfillBatchSize
+		if hi > len(selected) {
+			hi = len(selected)
+		}
+		ok, err := NewChunkBatchExtractTask(ctx, s.task, tenantID, selected[lo:hi], modelID,
+			knowledge.ID, attempt, b)
+		if err != nil {
+			enqueueErrs = append(enqueueErrs, fmt.Errorf("batch %d: %w", b, err))
+			continue
+		}
+		if ok {
+			enqueued++
+		}
+	}
+	logger.Infof(ctx, "Graph backfill: knowledge %s selected=%d batches=%d enqueued=%d model=%s attempt=%d",
+		knowledge.ID, len(selected), batches, enqueued, modelID, attempt)
+	if enqueued == 0 && batches > 0 {
+		return errors.Join(enqueueErrs...)
+	}
+	return nil
+}
+
+// NewChunkBatchExtractTask enqueues one batch graph extraction task.
+func NewChunkBatchExtractTask(
+	ctx context.Context,
+	client interfaces.TaskEnqueuer,
+	tenantID uint64,
+	chunks []*types.Chunk,
+	modelID string,
+	knowledgeID string,
+	attempt int,
+	batchIndex int,
+) (bool, error) {
+	if strings.ToLower(os.Getenv("NEO4J_ENABLE")) != "true" {
+		return false, nil
+	}
+	ids := make([]string, 0, len(chunks))
+	for _, c := range chunks {
+		ids = append(ids, c.ID)
+	}
+	taskPayload := types.ExtractChunkBatchPayload{
+		TenantID:    tenantID,
+		ChunkIDs:    ids,
+		ModelID:     modelID,
+		KnowledgeID: knowledgeID,
+		Attempt:     attempt,
+		BatchIndex:  batchIndex,
+	}
+	langfuse.InjectTracing(ctx, &taskPayload)
+	payload, err := json.Marshal(taskPayload)
+	if err != nil {
+		return false, err
+	}
+	task := asynq.NewTask(types.TypeChunkExtractBatch, payload,
+		asynq.Queue(types.QueueGraph), asynq.MaxRetry(3), asynq.Timeout(30*time.Minute))
+	info, err := client.Enqueue(task)
+	if err != nil {
+		return false, fmt.Errorf("failed to enqueue task: %w", err)
+	}
+	logger.Infof(ctx, "enqueued task: id=%s queue=%s batch=%d chunks=%d",
+		info.ID, types.QueueGraph, batchIndex, len(ids))
+	return true, nil
+}
+
+// ProcessChunkBatchExtract runs ONE graph extraction over several stored
+// chunks joined into a single text, then attributes each extracted entity to
+// the chunks whose prose actually mentions it (name containment; a node no
+// chunk mentions falls back to the whole batch). Writes the merged graph to
+// neo4j once. Backfill-only: it does not touch the finalizing counter.
+func (s *ChunkExtractService) ProcessChunkBatchExtract(ctx context.Context, t *asynq.Task) error {
+	var p types.ExtractChunkBatchPayload
+	if err := json.Unmarshal(t.Payload(), &p); err != nil {
+		logger.Errorf(ctx, "failed to unmarshal batch payload: %v", err)
+		return err
+	}
+	ctx = logger.WithRequestID(ctx, uuid.New().String())
+	ctx = logger.WithField(ctx, "extract_batch", p.BatchIndex)
+	ctx = context.WithValue(ctx, types.TenantIDContextKey, p.TenantID)
+
+	if strings.ToLower(os.Getenv("NEO4J_ENABLE")) != "true" {
+		logger.Infof(ctx, "graph batch extract: NEO4J disabled, skipping")
+		return nil
+	}
+	if attemptSuperseded(ctx, s.tracker(), p.KnowledgeID, p.Attempt) {
+		logger.Infof(ctx, "graph batch extract: attempt %d superseded for %s, skipping",
+			p.Attempt, p.KnowledgeID)
+		return nil
+	}
+
+	knowledge, err := s.knowledgeRepo.GetKnowledgeByIDOnly(ctx, p.KnowledgeID)
+	if err != nil {
+		return fmt.Errorf("get knowledge %s: %w", p.KnowledgeID, err)
+	}
+	if knowledge.ParseStatus == types.ParseStatusCancelled || knowledge.ParseStatus == types.ParseStatusDeleting {
+		logger.Infof(ctx, "graph batch extract: knowledge %s is %s, skipping", p.KnowledgeID, knowledge.ParseStatus)
+		return nil
+	}
+	processOverrides, _ := knowledge.ProcessOverrides()
+
+	chunks := make([]*types.Chunk, 0, len(p.ChunkIDs))
+	for _, cid := range p.ChunkIDs {
+		chunk, err := s.chunkRepo.GetChunkByID(ctx, p.TenantID, cid)
+		if errors.Is(err, repository.ErrChunkNotFound) {
+			continue // document re-parsed or chunk deleted mid-queue
+		}
+		if err != nil {
+			return fmt.Errorf("get chunk %s: %w", cid, err)
+		}
+		chunks = append(chunks, chunk)
+	}
+	if len(chunks) == 0 {
+		logger.Infof(ctx, "graph batch extract: no chunks remain in batch %d", p.BatchIndex)
+		return nil
+	}
+	kb, err := s.knowledgeBaseRepo.GetKnowledgeBaseByID(ctx, chunks[0].KnowledgeBaseID)
+	if err != nil {
+		return fmt.Errorf("get knowledge base: %w", err)
+	}
+	extractCfg := ResolveProcessConfig(kb, processOverrides).ExtractConfig
+	if !extractCfg.Enabled {
+		logger.Warnf(ctx, "graph batch extract: extract config not enabled, skipping batch %d", p.BatchIndex)
+		return nil
+	}
+	chatModel, err := s.modelService.GetChatModel(ctx, p.ModelID)
+	if err != nil {
+		return fmt.Errorf("get chat model: %w", err)
+	}
+
+	template := &types.PromptTemplateStructured{
+		Description: types.AppendCustomPromptInstructions(
+			s.template.Description, extractCfg.CustomInstructions, "graph_extraction"),
+		Tags: extractCfg.Tags,
+		Examples: []types.GraphData{{
+			Text:     extractCfg.Text,
+			Node:     extractCfg.Nodes,
+			Relation: extractCfg.Relations,
+		}},
+	}
+	extractor := chatpipeline.NewExtractor(chatModel, template)
+
+	var sb strings.Builder
+	for _, c := range chunks {
+		sb.WriteString(c.Content)
+		sb.WriteString("\n\n")
+	}
+	graph, err := extractor.Extract(ctx, sb.String())
+	if errors.Is(err, chatpipeline.ErrModelDeclined) {
+		logger.Warnf(ctx, "graph batch extract: model declined batch %d, skipping", p.BatchIndex)
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("graph extraction failed: %w", err)
+	}
+
+	// Attribute each node to the chunks whose prose mentions it; fall back to
+	// the whole batch when no chunk mentions the name.
+	for _, node := range graph.Node {
+		attributed := make([]string, 0, len(chunks))
+		for _, c := range chunks {
+			if node.Name != "" && strings.Contains(c.Content, node.Name) {
+				attributed = append(attributed, c.ID)
+			}
+		}
+		if len(attributed) == 0 {
+			for _, c := range chunks {
+				attributed = append(attributed, c.ID)
+			}
+		}
+		node.Chunks = attributed
+	}
+
+	graphCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	ns := types.NameSpace{
+		KnowledgeBase: chunks[0].KnowledgeBaseID,
+		Knowledge:     chunks[0].KnowledgeID,
+	}
+	if err := s.graphEngine.AddGraph(graphCtx, ns, []*types.GraphData{graph}); err != nil {
+		return fmt.Errorf("add graph: %w", err)
+	}
+	logger.Infof(ctx, "graph batch extract: batch %d done, nodes=%d relations=%d chunks=%d",
+		p.BatchIndex, len(graph.Node), len(graph.Relation), len(chunks))
+	return nil
+}

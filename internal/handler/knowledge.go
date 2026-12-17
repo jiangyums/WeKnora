@@ -319,6 +319,29 @@ func (h *KnowledgeHandler) enqueueKnowledgeListReembed(
 	return info.ID, nil
 }
 
+func (h *KnowledgeHandler) enqueueKnowledgeListGraphBackfill(
+	ctx context.Context, tenantID uint64, kbID string, ids []string,
+) (string, error) {
+	payload := types.KnowledgeListGraphBackfillPayload{
+		KnowledgeBaseID: kbID,
+		TenantID:        tenantID,
+		KnowledgeIDs:    ids,
+		Initiator:       types.TaskInitiatorFromContext(ctx),
+	}
+	langfuse.InjectTracing(ctx, &payload)
+	payloadBytes, err := json.Marshal(payload)
+	if err != nil {
+		return "", fmt.Errorf("marshal payload: %w", err)
+	}
+	task := asynq.NewTask(types.TypeKnowledgeListGraphBackfill, payloadBytes,
+		asynq.Queue(types.QueueMaintenance), asynq.MaxRetry(3), asynq.Timeout(time.Hour))
+	info, err := h.asynqClient.Enqueue(task)
+	if err != nil {
+		return "", fmt.Errorf("enqueue task: %w", err)
+	}
+	return info.ID, nil
+}
+
 // rebuildIndexMode reads the optional rebuild-index body. An empty body keeps
 // the reparse behaviour existing callers rely on.
 func rebuildIndexMode(c *gin.Context) (string, error) {
@@ -331,8 +354,10 @@ func rebuildIndexMode(c *gin.Context) (string, error) {
 		return types.RebuildIndexModeReparse, nil
 	case types.RebuildIndexModeReembed:
 		return mode, nil
+	case types.RebuildIndexModeGraphBackfill:
+		return mode, nil
 	default:
-		return "", errors.NewBadRequestError("mode must be reparse or reembed")
+		return "", errors.NewBadRequestError("mode must be reparse, reembed or graph_backfill")
 	}
 }
 
@@ -3511,8 +3536,8 @@ func (h *KnowledgeHandler) BatchReparseKnowledge(c *gin.Context) {
 // RebuildIndexRequest is the optional body of
 // POST /knowledge-bases/{id}/rebuild-index.
 type RebuildIndexRequest struct {
-	// Mode is "reparse" (the default) or "reembed".
-	Mode string `json:"mode" enums:"reparse,reembed"`
+	// Mode is "reparse" (the default), "reembed" or "graph_backfill".
+	Mode string `json:"mode" enums:"reparse,reembed,graph_backfill"`
 }
 
 // RebuildKnowledgeBaseIndex godoc
@@ -3597,6 +3622,8 @@ func (h *KnowledgeHandler) RebuildKnowledgeBaseIndex(c *gin.Context) {
 		var taskID string
 		if mode == types.RebuildIndexModeReembed {
 			taskID, err = h.enqueueKnowledgeListReembed(ctx, effectiveTenantID, kbID, ids[start:end])
+		} else if mode == types.RebuildIndexModeGraphBackfill {
+			taskID, err = h.enqueueKnowledgeListGraphBackfill(ctx, effectiveTenantID, kbID, ids[start:end])
 		} else {
 			taskID, err = h.enqueueKnowledgeListReparse(ctx, effectiveTenantID, kbID, ids[start:end], nil)
 		}

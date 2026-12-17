@@ -325,7 +325,7 @@ type SyncTaskParams struct {
 	TagService           interfaces.KnowledgeTagService
 	DataSourceService    interfaces.DataSourceService
 	SpanTracker          service.SpanTracker
-	ChunkExtractor       interfaces.TaskHandler `name:"chunkExtractor"`
+	ChunkExtractor       interfaces.ChunkExtractTaskHandler `name:"chunkExtractor"`
 	DataTableSummary     interfaces.TaskHandler `name:"dataTableSummary"`
 	ImageMultimodal      interfaces.TaskHandler `name:"imageMultimodal"`
 	KnowledgePostProcess interfaces.TaskHandler `name:"knowledgePostProcess"`
@@ -344,6 +344,7 @@ func RegisterSyncHandlers(params SyncTaskParams) {
 		params.Executor.SetFinalFailureHook(failer)
 	}
 	params.Executor.RegisterHandler(types.TypeChunkExtract, params.ChunkExtractor.Handle)
+	params.Executor.RegisterHandler(types.TypeChunkExtractBatch, params.ChunkExtractor.ProcessChunkBatchExtract)
 	params.Executor.RegisterHandler(types.TypeDataTableSummary, params.DataTableSummary.Handle)
 	params.Executor.RegisterHandler(types.TypeDocumentProcess, params.KnowledgeService.ProcessDocument)
 	params.Executor.RegisterHandler(types.TypeTemporaryDocumentProcess, params.TemporaryDocument.Process)
@@ -356,6 +357,7 @@ func RegisterSyncHandlers(params SyncTaskParams) {
 	params.Executor.RegisterHandler(types.TypeKnowledgeListDelete, params.KnowledgeService.ProcessKnowledgeListDelete)
 	params.Executor.RegisterHandler(types.TypeKnowledgeListReparse, params.KnowledgeService.ProcessKnowledgeListReparse)
 	params.Executor.RegisterHandler(types.TypeKnowledgeListReembed, params.KnowledgeService.ProcessKnowledgeListReembed)
+	params.Executor.RegisterHandler(types.TypeKnowledgeListGraphBackfill, params.KnowledgeService.ProcessKnowledgeListGraphBackfill)
 	params.Executor.RegisterHandler(types.TypeIndexDelete, params.TagService.ProcessIndexDelete)
 	params.Executor.RegisterHandler(types.TypeKBDelete, params.KnowledgeBaseService.ProcessKBDelete)
 	params.Executor.RegisterHandler(types.TypeImageMultimodal, params.ImageMultimodal.Handle)

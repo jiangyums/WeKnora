@@ -76,13 +76,14 @@ var queueDefinitions = []QueueDefinition{
 		TypeSummaryGeneration, TypeDataTableSummary, TypeKnowledgeAutoTag, TypeKnowledgeBaseProfile,
 	}},
 	{Name: QueueMultimodal, Pool: WorkerPoolEnrichment, Weight: 1, SharedWeight: 1, TaskTypes: []string{TypeImageMultimodal}},
-	{Name: QueueGraph, Pool: WorkerPoolEnrichment, Weight: 1, SharedWeight: 1, TaskTypes: []string{TypeChunkExtract}},
+	{Name: QueueGraph, Pool: WorkerPoolEnrichment, Weight: 1, SharedWeight: 1, TaskTypes: []string{TypeChunkExtract, TypeChunkExtractBatch}},{Name: QueueGraph, Pool: WorkerPoolEnrichment, Weight: 1, SharedWeight: 1, TaskTypes: []string{TypeChunkExtract}},
 	{Name: QueueQuestion, Pool: WorkerPoolEnrichment, Weight: 1, SharedWeight: 1, TaskTypes: []string{TypeQuestionGeneration}},
 	{Name: QueueMemory, Pool: WorkerPoolEnrichment, Weight: 1, SharedWeight: 1, TaskTypes: []string{TypeMemoryExtract}},
 	{Name: QueueSync, Pool: WorkerPoolMaintenance, Weight: 2, TaskTypes: []string{TypeDataSourceSync}},
 	{Name: QueueMaintenance, Pool: WorkerPoolMaintenance, Weight: 1, TaskTypes: []string{
 		TypeFAQImport, TypeKBClone, TypeIndexDelete, TypeKBDelete,
 		TypeKnowledgeListDelete, TypeKnowledgeListReparse, TypeKnowledgeListReembed, TypeKnowledgeMove,
+		TypeKnowledgeListGraphBackfill,
 	}},
 	{Name: QueueWiki, Pool: WorkerPoolWiki, Weight: 1, TaskTypes: []string{TypeWikiIngest, TypeWikiFinalize}},
 }
@@ -233,6 +234,7 @@ type WorkerServerStat struct {
 
 const (
 	TypeChunkExtract             = "chunk:extract"
+	TypeChunkExtractBatch         = "chunk:extract_batch"         // graph extraction over a batch of stored chunks
 	TypeDocumentProcess          = "document:process"           // 文档处理任务
 	TypeFAQImport                = "faq:import"                 // FAQ导入任务（包含dry run模式）
 	TypeQuestionGeneration       = "question:generation"        // 问题生成任务
@@ -243,6 +245,7 @@ const (
 	TypeKnowledgeListDelete      = "knowledge:list_delete"      // 批量删除知识任务
 	TypeKnowledgeListReparse     = "knowledge:list_reparse"     // 批量重解析知识任务
 	TypeKnowledgeListReembed     = "knowledge:list_reembed"     // re-embed stored chunks of a knowledge list
+	TypeKnowledgeListGraphBackfill = "knowledge:list_graph_backfill" // graph extraction over stored chunks of a knowledge list
 	TypeKnowledgeMove            = "knowledge:move"             // 知识移动任务
 	TypeDataTableSummary         = "datatable:summary"          // 表格摘要任务
 	TypeImageMultimodal          = "image:multimodal"           // 图片多模态处理任务（OCR + VLM Caption）
@@ -277,6 +280,19 @@ type MemoryExtractPayload struct {
 	// is what the settings UI promises.
 	ChatModelID string `json:"chat_model_id,omitempty"`
 	Language    string `json:"language,omitempty"`
+}
+
+// ExtractChunkPayload represents the extract chunk task payload
+// ExtractChunkBatchPayload represents a batch graph extraction task over
+// several stored chunks of one knowledge (graph backfill / staged pipeline).
+type ExtractChunkBatchPayload struct {
+	TracingContext
+	TenantID    uint64   `json:"tenant_id"`
+	ChunkIDs    []string `json:"chunk_ids"`
+	ModelID     string   `json:"model_id"`
+	KnowledgeID string   `json:"knowledge_id"`
+	Attempt     int      `json:"attempt,omitempty"`
+	BatchIndex  int      `json:"batch_index,omitempty"`
 }
 
 // ExtractChunkPayload represents the extract chunk task payload
@@ -481,6 +497,17 @@ type KnowledgeListReembedPayload struct {
 	Initiator       TaskInitiator `json:"initiator,omitempty"`
 }
 
+// KnowledgeListGraphBackfillPayload drives graph entity/relation extraction
+// over the stored chunks of a knowledge list without re-parsing the
+// documents.
+type KnowledgeListGraphBackfillPayload struct {
+	TracingContext
+	KnowledgeBaseID string        `json:"knowledge_base_id"`
+	TenantID        uint64        `json:"tenant_id"`
+	KnowledgeIDs    []string      `json:"knowledge_ids"`
+	Initiator       TaskInitiator `json:"initiator,omitempty"`
+}
+
 // Modes of POST /knowledge-bases/{id}/rebuild-index.
 const (
 	// RebuildIndexModeReparse re-parses every document, producing chunks,
@@ -489,6 +516,9 @@ const (
 	// RebuildIndexModeReembed rebuilds the index entries from the chunks and
 	// generated questions already stored, calling only the embedding model.
 	RebuildIndexModeReembed = "reembed"
+	// RebuildIndexModeGraphBackfill runs graph entity/relation extraction
+	// over the documents' stored chunks without re-parsing them.
+	RebuildIndexModeGraphBackfill = "graph_backfill"
 )
 
 // KnowledgeMovePayload represents the knowledge move task payload
