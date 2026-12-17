@@ -3765,6 +3765,18 @@
       },
       {
         "id": "z-ai/glm-5.3-flash",
+        "name": "GLM-5.3 Flash",
+        "reasoning": true,
+        "input": [
+          "text"
+        ],
+        "context_window": 1000000,
+        "max_output_tokens": 131072,
+        "cost": {
+          "input": 0,
+          "output": 0
+        },
+        "source": "https://build.nvidia.com",
         "compat": {
           "thinking_format": "openai",
           "supports_reasoning_effort": true
