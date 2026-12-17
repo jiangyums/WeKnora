@@ -47,19 +47,27 @@ var keyPoolLuaScript = redis.NewScript(`
 // 若 model 没有配置 api_keys，返回 ErrNoAPIKeys。
 func acquireKeyFromPool(ctx context.Context, rdb *redis.Client, modelID string) (string, error) {
 	poolKey := fmt.Sprintf("weknora:keypool:%s", modelID)
-	now := float64(time.Now().UnixMilli())
+	now := time.Now().UnixMilli()
 
 	// 尝试挑选 key
 	res := keyPoolLuaScript.Run(ctx, rdb, []string{poolKey}, now, 1500)
 	if res.Err() != nil {
 		return "", fmt.Errorf("redis acquire key error: %w", res.Err())
 	}
-	arr, ok := res.Result().([]interface{})
+	raw, err := res.Result()
+	if err != nil {
+		return "", fmt.Errorf("redis acquire key result error: %w", err)
+	}
+	arr, ok := raw.([]interface{})
 	if !ok || len(arr) < 2 {
 		return "", fmt.Errorf("unexpected acquire key result")
 	}
-	status := int(arr[0].(float64))
-	idx := arr[1].(string)
+	// Lua 整数经 go-redis 返回 int64，浮点返回 float64，两种都要能断言
+	status, ok1 := luaNumber(arr[0])
+	idx, ok2 := arr[1].(string)
+	if !ok1 || !ok2 {
+		return "", fmt.Errorf("unexpected acquire key result types")
+	}
 	if status != 1 {
 		// 全部在冷却中
 		return "", nil // caller can retry later
@@ -151,4 +159,18 @@ func mapKeyIDToIndex(keyID string) (int, bool) {
 		return 0, false
 	}
 	return idx, true
+}
+
+// luaNumber 把 Lua 脚本返回的数字（int64 或 float64）统一转成 int。
+func luaNumber(v interface{}) (int, bool) {
+	switch n := v.(type) {
+	case int64:
+		return int(n), true
+	case float64:
+		return int(n), true
+	case int:
+		return n, true
+	default:
+		return 0, false
+	}
 }
