@@ -175,7 +175,7 @@ func NewChunkBatchExtractTask(
 // the chunks whose prose actually mentions it (name containment; a node no
 // chunk mentions falls back to the whole batch). Writes the merged graph to
 // neo4j once. Backfill-only: it does not touch the finalizing counter.
-func (s *ChunkExtractService) ProcessChunkBatchExtract(ctx context.Context, t *asynq.Task) error {
+func (s *ChunkExtractService) ProcessChunkBatchExtract(ctx context.Context, t *asynq.Task) (handleErr error) {
 	var p types.ExtractChunkBatchPayload
 	if err := json.Unmarshal(t.Payload(), &p); err != nil {
 		logger.Errorf(ctx, "failed to unmarshal batch payload: %v", err)
@@ -194,6 +194,35 @@ func (s *ChunkExtractService) ProcessChunkBatchExtract(ctx context.Context, t *a
 			p.Attempt, p.KnowledgeID)
 		return nil
 	}
+
+	// Open a postprocess subspan keyed by batch ordinal so the trace viewer
+	// reflects the batched backfill work (running / done / failed) instead of
+	// only the historical per-chunk spans.
+	var gSpan *Span
+	if p.KnowledgeID != "" && p.Attempt > 0 {
+		parent := s.tracker().LookupStage(ctx, p.KnowledgeID, p.Attempt, types.StagePostProcess)
+		if parent != nil {
+			gSpan = s.tracker().BeginSubSpan(ctx, parent,
+				fmt.Sprintf("postprocess.graph.batch[%d]", p.BatchIndex),
+				types.SpanKindSubSpan,
+				types.JSONMap{
+					"batch_index": p.BatchIndex,
+					"chunk_count": len(p.ChunkIDs),
+					"model_id":    p.ModelID,
+				})
+		}
+	}
+	graphOut := types.JSONMap{}
+	defer func() {
+		if gSpan == nil {
+			return
+		}
+		if handleErr != nil {
+			s.tracker().FailSpan(ctx, gSpan, "GRAPH_EXTRACT_FAILED", handleErr.Error(), handleErr)
+		} else {
+			s.tracker().EndSpan(ctx, gSpan, graphOut)
+		}
+	}()
 
 	knowledge, err := s.knowledgeRepo.GetKnowledgeByIDOnly(ctx, p.KnowledgeID)
 	if err != nil {
@@ -301,6 +330,9 @@ func (s *ChunkExtractService) ProcessChunkBatchExtract(ctx context.Context, t *a
 	if err := s.graphEngine.AddGraph(graphCtx, ns, []*types.GraphData{graph}); err != nil {
 		return fmt.Errorf("add graph: %w", err)
 	}
+	graphOut["nodes"] = len(graph.Node)
+	graphOut["relations"] = len(graph.Relation)
+	graphOut["chunks"] = len(chunks)
 	logger.Infof(ctx, "graph batch extract: batch %d done, nodes=%d relations=%d chunks=%d",
 		p.BatchIndex, len(graph.Node), len(graph.Relation), len(chunks))
 	return nil
