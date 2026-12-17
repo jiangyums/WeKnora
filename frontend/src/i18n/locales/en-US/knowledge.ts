@@ -498,7 +498,10 @@ export default {
       duration: 'Duration',
       attempt: 'Attempt',
       tasks: 'Background tasks',
-      tasksValue: '{running} running · {failed} failed · {completed} done'
+      tasksValue: '{running} running · {failed} failed · {completed} done',
+      graphBackfill: 'Graph backfill',
+      graphBackfillValue: '{done}/{total} · running',
+      graphBackfillDone: '{done}/{total} · done'
     },
     refresh: 'Refresh now',
     copy: 'Copy',

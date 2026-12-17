@@ -125,6 +125,25 @@ func (s *knowledgeService) backfillKnowledgeGraph(ctx context.Context, knowledge
 	if enqueued == 0 && batches > 0 {
 		return errors.Join(enqueueErrs...)
 	}
+	// Record a grouping span so the trace viewer can show the backfill as
+	// one progress bar with a total, instead of only the per-batch
+	// subspans (which carry no notion of how many batches exist).
+	if attempt > 0 {
+		if parent := s.tracker().LookupStage(ctx, knowledge.ID, attempt, types.StagePostProcess); parent != nil {
+			grp := s.tracker().BeginSubSpan(ctx, parent, "postprocess.graph.backfill",
+				types.SpanKindSubSpan, types.JSONMap{
+					"total_batches": batches,
+					"batch_size":    graphBackfillBatchSize,
+					"model_id":      modelID,
+				})
+			if grp != nil {
+				s.tracker().EndSpan(ctx, grp, types.JSONMap{
+					"total_batches": batches,
+					"enqueued":      enqueued,
+				})
+			}
+		}
+	}
 	return nil
 }
 

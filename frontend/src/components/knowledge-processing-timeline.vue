@@ -1350,6 +1350,33 @@ const postprocessTaskStats = computed(() =>
   summarizePostprocessTasks(data.value?.trace),
 )
 
+// Graph backfill (rebuild-index mode=graph_backfill) writes one
+// postprocess.graph.backfill span carrying total_batches; the per-batch
+// subspans (postprocess.graph.batch[i]) live under postprocess. Surface
+// the aggregate as a progress chip so a completed document whose graph is
+// still being backfilled does not look "done" overall.
+const graphBackfillProgress = computed<{ total: number; done: number; running: number } | null>(() => {
+  const trace = data.value?.trace as any
+  if (!trace) return null
+  let total = 0
+  const counts = { done: 0, running: 0 }
+  const walk = (n: any) => {
+    for (const c of n.children || []) {
+      const base = (c.name || '').split('[')[0]
+      if (base === 'postprocess.graph.backfill') {
+        total = Number(c.input?.total_batches) || 0
+      } else if (base === 'postprocess.graph.batch') {
+        if (c.status === 'done' || c.status === 'completed') counts.done++
+        else if (c.status === 'running' || c.status === 'pending') counts.running++
+      }
+      walk(c)
+    }
+  }
+  walk(trace)
+  if (total <= 0) return null
+  return { total, done: counts.done, running: counts.running }
+})
+
 interface HeadStat {
   key: string
   label: string
@@ -1390,6 +1417,18 @@ const headStats = computed<HeadStat[]>(() => {
       }),
       mono: false,
       note: postprocess.running > 0 || postprocess.failed > 0,
+    })
+  }
+  const gb = graphBackfillProgress.value
+  if (gb && (gb.running > 0 || gb.done < gb.total)) {
+    out.push({
+      key: 'graph_backfill',
+      label: t('knowledgeStages.stat.graphBackfill'),
+      value: gb.running > 0
+        ? t('knowledgeStages.stat.graphBackfillValue', { done: gb.done, total: gb.total })
+        : t('knowledgeStages.stat.graphBackfillDone', { done: gb.done, total: gb.total }),
+      mono: false,
+      note: gb.running > 0,
     })
   }
   if (attemptTabs.value.length === 0 && data.value.current_attempt) {

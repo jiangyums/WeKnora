@@ -1229,7 +1229,10 @@ export default {
       duration: '耗时',
       attempt: '尝试',
       tasks: '后台任务',
-      tasksValue: '运行中 {running} · 失败 {failed} · 已完成 {completed}'
+      tasksValue: '运行中 {running} · 失败 {failed} · 已完成 {completed}',
+      graphBackfill: '图谱补跑',
+      graphBackfillValue: '{done}/{total} · 运行中',
+      graphBackfillDone: '{done}/{total} · 完成'
     },
     refresh: '立即刷新',
     copy: '复制',
