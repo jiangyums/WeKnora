@@ -292,7 +292,18 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	must(container.Provide(service.NewKnowledgeTagService))
 	must(container.Provide(embedding.NewBatchEmbedder))
 	must(container.Provide(modelgov.New))
-	must(container.Provide(service.NewModelService))
+	must(container.Provide(func(
+		governance *modelgov.Service,
+		repo interfaces.ModelRepository,
+		kbRepo interfaces.KnowledgeBaseRepository,
+		agentRepo interfaces.CustomAgentRepository,
+		ollamaService *ollama.OllamaService,
+		pooler embedding.EmbedderPooler,
+		tenantService interfaces.TenantService,
+		rdb *redis.Client,
+	) interfaces.ModelService {
+		return service.NewModelServiceWithRedis(governance, repo, kbRepo, agentRepo, ollamaService, pooler, tenantService, rdb)
+	}))
 	must(container.Provide(service.NewDatasetService))
 	must(container.Provide(service.NewEvaluationService))
 	must(container.Provide(service.NewUserService))

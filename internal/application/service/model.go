@@ -21,6 +21,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"github.com/Tencent/WeKnora/internal/utils"
+	"github.com/redis/go-redis/v9"
 )
 
 // ErrModelNotFound is returned when a model cannot be found in the repository
@@ -28,13 +29,14 @@ var ErrModelNotFound = errors.New("model not found")
 
 // modelService implements the model service interface
 type modelService struct {
-	governance    *modelgov.Service
-	repo          interfaces.ModelRepository
-	kbRepo        interfaces.KnowledgeBaseRepository
-	agentRepo     interfaces.CustomAgentRepository
-	ollamaService *ollama.OllamaService
-	pooler        embedding.EmbedderPooler
-	tenantService interfaces.TenantService
+	governance     *modelgov.Service
+	repo           interfaces.ModelRepository
+	kbRepo         interfaces.KnowledgeBaseRepository
+	agentRepo      interfaces.CustomAgentRepository
+	ollamaService  *ollama.OllamaService
+	pooler         embedding.EmbedderPooler
+	tenantService  interfaces.TenantService
+	rdb            *redis.Client // optional, for key pool
 }
 
 // NewModelService creates a new model service instance
@@ -56,6 +58,22 @@ func NewModelService(governance *modelgov.Service, repo interfaces.ModelReposito
 	}
 }
 
+// NewModelServiceWithRedis creates a model service with a Redis client for the key pool.
+func NewModelServiceWithRedis(governance *modelgov.Service, repo interfaces.ModelRepository,
+	kbRepo interfaces.KnowledgeBaseRepository,
+	agentRepo interfaces.CustomAgentRepository,
+	ollamaService *ollama.OllamaService,
+	pooler embedding.EmbedderPooler,
+	tenantService interfaces.TenantService,
+	rdb *redis.Client,
+) interfaces.ModelService {
+	svc := NewModelService(governance, repo, kbRepo, agentRepo, ollamaService, pooler, tenantService)
+	if ms, ok := svc.(*modelService); ok {
+		ms.rdb = rdb
+	}
+	return svc
+}
+
 // decryptAppSecret 解密 AppSecret（如果为空或 cryptoSvc 为空则原样返回）
 func (s *modelService) decryptAppSecret(encrypted string) string {
 	if encrypted == "" {
@@ -67,6 +85,12 @@ func (s *modelService) decryptAppSecret(encrypted string) string {
 		}
 	}
 	return encrypted
+}
+
+// SetRedisClient 为 modelService 注入 Redis 客户端，用于 key pool 功能。
+// 在生产环境的容器初始化时调用，以便在模型处理中使用全局 key pool。
+func (s *modelService) SetRedisClient(rdb *redis.Client) {
+	s.rdb = rdb
 }
 
 // resolveWeKnoraCloudCredentials 为 WeKnoraCloud 厂商模型补全 AppID/AppSecret。
@@ -753,6 +777,28 @@ func (s *modelService) GetChatModel(ctx context.Context, modelId string) (chat.C
 }
 
 func (s *modelService) rawChat(ctx context.Context, model *types.Model) (chat.Chat, error) {
+	// 1) 若模型配置了 api_keys，从 key pool 获取一个可用的 key ID；
+	//    否则回退到单 key（APIKey）。pool 为空或全部分冷却时阻塞等待
+	//    （bounded wait），超时后回退到单 key。
+	var apiKey string
+	if s.rdb != nil && len(model.Parameters.APIKeys) > 0 {
+		_ = EnsureKeyPoolInitialized(ctx, s.rdb, model.ID, len(model.Parameters.APIKeys))
+		keyID := acquireKeyWithWait(ctx, s.rdb, model.ID)
+		if idx, ok := mapKeyIDToIndex(keyID); ok && idx < len(model.Parameters.APIKeys) {
+			apiKey = model.Parameters.APIKeys[idx]
+		}
+	}
+	if apiKey == "" {
+		apiKey = model.Parameters.APIKey
+	}
+	// 2) 暂时覆盖模型的 APIKey，使 ConfigFromModel 读取到正确的 key
+	origAPIKey := model.Parameters.APIKey
+	model.Parameters.APIKey = apiKey
+	defer func() {
+		// 恢复原始 key，防止对后续模型调用产生影响
+		model.Parameters.APIKey = origAPIKey
+	}()
+
 	appID, appSecret := s.resolveWeKnoraCloudCredentials(ctx, &model.Parameters)
 	chatModel, err := chat.NewChat(chat.ConfigFromModel(model, appID, appSecret), s.ollamaService)
 	if err != nil {

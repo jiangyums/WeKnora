@@ -124,7 +124,8 @@ type EmbeddingParameters struct {
 
 type ModelParameters struct {
 	BaseURL             string              `yaml:"base_url"             json:"base_url"`
-	APIKey              string              `yaml:"api_key"              json:"api_key"`
+	APIKey              string              `yaml:"api_key"              json:"api_key"` // 单 key 后备（兼容旧数据）
+	APIKeys             []string            `yaml:"api_keys,omitempty"   json:"api_keys,omitempty"` // 关键池：加密后的 key 列表，至少一个元素
 	InterfaceType       string              `yaml:"interface_type"       json:"interface_type"`
 	EmbeddingParameters EmbeddingParameters `yaml:"embedding_parameters" json:"embedding_parameters"`
 	ParameterSize       string              `yaml:"parameter_size"       json:"parameter_size"` // Ollama model parameter size (e.g., "7B", "13B", "70B")
@@ -259,12 +260,20 @@ type Model struct {
 }
 
 // Value implements the driver.Valuer interface, used to convert ModelParameters to database value.
-// Encrypts APIKey and AppSecret before persisting to database (value receiver = no memory pollution).
+// Encrypts APIKey, APIKeys and AppSecret before persisting to database (value receiver = no memory pollution).
 func (c ModelParameters) Value() (driver.Value, error) {
 	if key := utils.GetAESKey(); key != nil {
 		if c.APIKey != "" {
 			if encrypted, err := utils.EncryptAESGCM(c.APIKey, key); err == nil {
 				c.APIKey = encrypted
+			}
+		}
+		for i, k := range c.APIKeys {
+			if k == "" {
+				continue
+			}
+			if encrypted, err := utils.EncryptAESGCM(k, key); err == nil {
+				c.APIKeys[i] = encrypted
 			}
 		}
 		if c.AppSecret != "" {
@@ -303,6 +312,14 @@ func (c *ModelParameters) Scan(value interface{}) error {
 	} else {
 		log.Printf("[crypto] model parameters app_secret: decrypt failed (SYSTEM_AES_KEY missing/rotated?), treating as unconfigured")
 		c.AppSecret = ""
+	}
+	for i, k := range c.APIKeys {
+		if plain, ok := utils.DecryptStoredSecretLenient(k); ok {
+			c.APIKeys[i] = plain
+		} else if k != "" {
+			log.Printf("[crypto] model parameters api_keys[%d]: decrypt failed (SYSTEM_AES_KEY missing/rotated?), treating as unconfigured", i)
+			c.APIKeys[i] = ""
+		}
 	}
 	return nil
 }
