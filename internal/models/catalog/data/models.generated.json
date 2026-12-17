@@ -3762,6 +3762,21 @@
         "name": "NV-RerankQA Mistral 4B v3",
         "type": "Rerank",
         "source": "https://build.nvidia.com"
+      },
+      {
+        "id": "z-ai/glm-5.3-flash",
+        "compat": {
+          "thinking_format": "openai",
+          "supports_reasoning_effort": true
+        },
+        "thinking_levels": {
+          "off": null,
+          "minimal": "low",
+          "low": "low",
+          "medium": "high",
+          "xhigh": "max",
+          "max": "max"
+        }
       }
     ],
     "openai": [

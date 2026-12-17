@@ -1354,6 +1354,21 @@
         }
       },
       {
+        "id": "z-ai/glm-5.3-flash",
+        "compat": {
+          "thinking_format": "openai",
+          "supports_reasoning_effort": true
+        },
+        "thinking_levels": {
+          "off": null,
+          "minimal": "low",
+          "low": "low",
+          "medium": "high",
+          "xhigh": "max",
+          "max": "max"
+        }
+      },
+      {
         "id": "moonshotai/kimi-k3",
         "compat": {
           "max_tokens_field": "max_completion_tokens",

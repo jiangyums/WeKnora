@@ -179,7 +179,14 @@ func NewExtractor(
 		chatOpt: &chat.ChatOptions{
 			Temperature: 0.3,
 			MaxTokens:   entityExtractionMaxTokens,
-			Thinking:    &think,
+			// Ask for the lowest graded reasoning level. Vendors whose
+			// thinking switches are all-or-nothing still honour Thinking:false
+			// below; for always-thinking models (e.g. z-ai/glm-5.3 on NVIDIA
+			// NIM, where reasoning_effort defaults to "max") ReasoningLow is
+			// the only way to stop the model from spending the whole output
+			// budget on reasoning_content and returning an empty content.
+			ReasoningEffort: chat.ReasoningLow,
+			Thinking:        &think,
 		},
 	}
 }
