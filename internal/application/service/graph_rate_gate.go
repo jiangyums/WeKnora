@@ -32,10 +32,38 @@ import (
 const (
 	graphGateCooldownKey  = "weknora:graph_extract:rate_limit_until_ms"
 	graphGateStrikesKey   = "weknora:graph_extract:rate_limit_strikes"
+	graphGateLastCallKey  = "weknora:graph_extract:last_call_ms"
 	graphGateStrikesTTL   = 24 * time.Hour
 	graphGateBaseCooldown = time.Minute
 	graphGateMaxCooldown  = 2 * time.Hour
+	// graphGateMinInterval is the minimum spacing between two graph
+	// extraction LLM calls, across every worker: nvidia appends 40 requests
+	// per minute (60s / 40 = 1.5s). This is unconditional pacing, not a
+	// reaction to a 429: it applies whether the previous call was answered
+	// 200, 429 or an error.
+	graphGateMinInterval = 1500 * time.Millisecond
 )
+
+// graphGateAcquireScript atomically reserves the next call slot if enough
+// time has passed since the previous one; otherwise it returns the remaining
+// wait in milliseconds without reserving anything. It returns {1, 0} on
+// success and {0, remaining_ms} while throttled.
+//
+// KEYS[1] = last call timestamp key
+// ARGV[1] = now in unix milliseconds
+// ARGV[2] = minimum spacing in milliseconds
+// ARGV[3] = key TTL in seconds
+var graphGateAcquireScript = redis.NewScript(`
+local last = tonumber(redis.call('GET', KEYS[1]) or '0')
+local now = tonumber(ARGV[1])
+local minGap = tonumber(ARGV[2])
+local wait = last + minGap - now
+if wait > 0 then
+  return {0, wait}
+end
+redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[3])
+return {1, 0}
+`)
 
 // GraphRateLimitedError is returned from a graph extraction task when the
 // shared rate-limit gate says the upstream model must not be called yet.
@@ -114,6 +142,42 @@ func (g *graphExtractGate) reset(ctx context.Context) {
 		return
 	}
 	g.rdb.Del(ctx, graphGateStrikesKey)
+}
+
+// acquire blocks until this caller may make the next graph extraction LLM
+// call under the shared 1.5s minimum-spacing rule, then reserves the slot.
+// It is unconditional: it runs before every call regardless of how the
+// previous call was answered. A nil gate returns immediately.
+func (g *graphExtractGate) acquire(ctx context.Context) {
+	if g == nil || g.rdb == nil {
+		return
+	}
+	const minGapMs = int64(graphGateMinInterval / time.Millisecond)
+	const ttlSeconds = 60
+	for {
+		nowMs := g.now().UnixMilli()
+		res, err := graphGateAcquireScript.Run(ctx, g.rdb,
+			[]string{graphGateLastCallKey}, nowMs, minGapMs, ttlSeconds).Int64Slice()
+		if err != nil || len(res) != 2 {
+			// Redis unavailable: fail open so a cache outage cannot stall
+			// extraction. The circuit breaker still protects against 429s.
+			return
+		}
+		if res[0] == 1 {
+			return
+		}
+		wait := time.Duration(res[1]) * time.Millisecond
+		if wait < time.Millisecond {
+			wait = time.Millisecond
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
 }
 
 // deferError builds the retryable error for a task held back by the gate.

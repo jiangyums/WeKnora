@@ -384,6 +384,9 @@ func (s *ChunkExtractService) Handle(ctx context.Context, t *asynq.Task) error {
 		graphOut["skipped"] = "rate_limit_gate"
 		return handleErr
 	}
+	// Unconditional pacing: at most one graph extraction call per 1.5s
+	// across all workers, regardless of how previous calls were answered.
+	s.rateGate.acquire(ctx)
 	graph, err := extractor.Extract(ctx, chunk.Content)
 	if errors.Is(err, chatpipeline.ErrModelDeclined) {
 		// The model answered in prose (e.g. declined a table-of-contents

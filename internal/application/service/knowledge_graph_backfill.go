@@ -258,6 +258,9 @@ func (s *ChunkExtractService) ProcessChunkBatchExtract(ctx context.Context, t *a
 		logger.Warnf(ctx, "graph batch extract: batch %d deferred, gate open for %s", p.BatchIndex, wait.Round(time.Second))
 		return s.rateGate.deferError("graph extraction paused by rate-limit gate", wait)
 	}
+	// Unconditional pacing: at most one graph extraction call per 1.5s
+	// across all workers, regardless of how previous calls were answered.
+	s.rateGate.acquire(ctx)
 	graph, err := extractor.Extract(ctx, sb.String())
 	if errors.Is(err, chatpipeline.ErrModelDeclined) {
 		logger.Warnf(ctx, "graph batch extract: model declined batch %d, skipping", p.BatchIndex)
