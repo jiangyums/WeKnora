@@ -30,14 +30,14 @@ var ErrModelNotFound = errors.New("model not found")
 
 // modelService implements the model service interface
 type modelService struct {
-	governance     *modelgov.Service
-	repo           interfaces.ModelRepository
-	kbRepo         interfaces.KnowledgeBaseRepository
-	agentRepo      interfaces.CustomAgentRepository
-	ollamaService  *ollama.OllamaService
-	pooler         embedding.EmbedderPooler
-	tenantService  interfaces.TenantService
-	rdb            *redis.Client // optional, for key pool
+	governance    *modelgov.Service
+	repo          interfaces.ModelRepository
+	kbRepo        interfaces.KnowledgeBaseRepository
+	agentRepo     interfaces.CustomAgentRepository
+	ollamaService *ollama.OllamaService
+	pooler        embedding.EmbedderPooler
+	tenantService interfaces.TenantService
+	rdb           *redis.Client // optional, for key pool
 }
 
 // NewModelService creates a new model service instance
