@@ -48,7 +48,7 @@ var keyPoolLuaScript = redis.NewScript(`
 func acquireKeyFromPool(ctx context.Context, rdb *redis.Client, modelID string) (string, error) {
 	poolKey := fmt.Sprintf("weknora:keypool:%s", modelID)
 	now := time.Now().UnixMilli()
-
+	before, _ := rdb.HGetAll(ctx, poolKey).Result()
 	// 尝试挑选 key
 	res := keyPoolLuaScript.Run(ctx, rdb, []string{poolKey}, now, 1500)
 	if res.Err() != nil {
@@ -58,6 +58,7 @@ func acquireKeyFromPool(ctx context.Context, rdb *redis.Client, modelID string) 
 	if err != nil {
 		return "", fmt.Errorf("redis acquire key result error: %w", err)
 	}
+	logger.Infof(ctx, "[KeyPool] acquire debug: now=%d before=%v raw=%v", now, before, raw)
 	arr, ok := raw.([]interface{})
 	if !ok || len(arr) < 2 {
 		return "", fmt.Errorf("unexpected acquire key result")
