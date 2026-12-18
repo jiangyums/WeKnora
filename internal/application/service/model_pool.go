@@ -43,6 +43,12 @@ const (
 	// caller crashes; live calls refresh the lease through a heartbeat.
 	modelPoolLeaseTTL = 2 * time.Minute
 	modelPoolPollWait = 250 * time.Millisecond
+	// modelPoolMaxAttempts bounds how many distinct slots one logical call may
+	// try. A slot that answers 4xx/5xx (or opens a governance circuit) is
+	// backed off and the call is retried on the next ready slot, so a single
+	// bad model/key cannot fail a whole call — critical for stages like the
+	// wiki candidate pass that issue one call and treat its outcome as final.
+	modelPoolMaxAttempts = 3
 )
 
 func modelPoolRedisKeys(tenantID uint64) (poolKey, backoffKey, strikesKey, activeKey string) {
@@ -498,67 +504,107 @@ func (p *modelPoolChat) observe(ctx context.Context, slot modelPoolSlot, pooled 
 	}
 }
 
+// observeDetached runs observe on a context that survives caller cancellation
+// so a terminal failure still backs off the slot.
+func (p *modelPoolChat) observeDetached(ctx context.Context, slot modelPoolSlot, pooled bool, err error) {
+	obsCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	p.observe(obsCtx, slot, pooled, err)
+}
+
+// poolSlotRetryable reports whether a slot's failure should send the call to
+// another slot instead of surfacing the error. Only pooled attempts qualify.
+func poolSlotRetryable(err error) bool {
+	if err == nil {
+		return false
+	}
+	status := httpStatusFromErr(err)
+	return (status >= 400 && status < 600) || errors.Is(err, modelgov.ErrCircuit)
+}
+
 func (p *modelPoolChat) Chat(
 	ctx context.Context, messages []chat.Message, opts *chat.ChatOptions,
 ) (*types.ChatResponse, error) {
-	slot, client, pooled, release, err := p.prepare(ctx)
-	if err != nil {
-		return nil, err
+	var lastErr error
+	for attempt := 0; attempt < modelPoolMaxAttempts; attempt++ {
+		slot, client, pooled, release, err := p.prepare(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if !pooled {
+			// Fallback client (Redis unavailable): no slot state to protect.
+			resp, callErr := client.Chat(ctx, messages, opts)
+			release()
+			return resp, callErr
+		}
+		resp, callErr := client.Chat(ctx, messages, opts)
+		release()
+		p.observeDetached(ctx, slot, true, callErr)
+		if callErr == nil {
+			return resp, nil
+		}
+		lastErr = callErr
+		if !poolSlotRetryable(callErr) || attempt == modelPoolMaxAttempts-1 {
+			return resp, callErr
+		}
+		logger.Warnf(ctx, "[ModelPool] slot=%s failed, retrying another slot (%d/%d): %v",
+			slot.slotID, attempt+1, modelPoolMaxAttempts, callErr)
 	}
-	resp, err := client.Chat(ctx, messages, opts)
-	release()
-	obsCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-	p.observe(obsCtx, slot, pooled, err)
-	cancel()
-	return resp, err
+	return nil, lastErr
 }
 
 func (p *modelPoolChat) ChatStream(
 	ctx context.Context, messages []chat.Message, opts *chat.ChatOptions,
 ) (<-chan types.StreamResponse, error) {
-	slot, client, pooled, release, err := p.prepare(ctx)
-	if err != nil {
-		return nil, err
-	}
-	ch, err := client.ChatStream(ctx, messages, opts)
-	if err != nil {
-		release()
-		obsCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-		p.observe(obsCtx, slot, pooled, err)
-		cancel()
-		return ch, err
-	}
-	if ch == nil {
-		release()
-		obsCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-		p.observe(obsCtx, slot, pooled, nil)
-		cancel()
-		return ch, nil
-	}
-	out := make(chan types.StreamResponse)
-	go func() {
-		defer close(out)
-		var callErr error
-		defer func() {
-			release()
-			obsCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-			defer cancel()
-			p.observe(obsCtx, slot, pooled, callErr)
-		}()
-		for ev := range ch {
-			if callErr == nil && ev.StreamCause != nil {
-				callErr = ev.StreamCause
-			}
-			select {
-			case out <- ev:
-			case <-ctx.Done():
-				go func() {
-					for range ch {
-					}
-				}()
-				return
-			}
+	var lastErr error
+	for attempt := 0; attempt < modelPoolMaxAttempts; attempt++ {
+		slot, client, pooled, release, err := p.prepare(ctx)
+		if err != nil {
+			return nil, err
 		}
-	}()
-	return out, nil
+		ch, err := client.ChatStream(ctx, messages, opts)
+		if err == nil && ch == nil {
+			release()
+			p.observeDetached(ctx, slot, pooled, nil)
+			return nil, nil
+		}
+		if err != nil {
+			release()
+			p.observeDetached(ctx, slot, pooled, err)
+			lastErr = err
+			if !pooled || !poolSlotRetryable(err) || attempt == modelPoolMaxAttempts-1 {
+				return nil, err
+			}
+			logger.Warnf(ctx, "[ModelPool] stream slot=%s failed to start, retrying another slot (%d/%d): %v",
+				slot.slotID, attempt+1, modelPoolMaxAttempts, err)
+			continue
+		}
+		// Ownership of the slot moves to the forwarding goroutine, which
+		// releases it (and backs off on failure) when the stream ends.
+		out := make(chan types.StreamResponse)
+		go func() {
+			defer close(out)
+			var callErr error
+			defer func() {
+				release()
+				p.observeDetached(ctx, slot, pooled, callErr)
+			}()
+			for ev := range ch {
+				if callErr == nil && ev.StreamCause != nil {
+					callErr = ev.StreamCause
+				}
+				select {
+				case out <- ev:
+				case <-ctx.Done():
+					go func() {
+						for range ch {
+						}
+					}()
+					return
+				}
+			}
+		}()
+		return out, nil
+	}
+	return nil, lastErr
 }
