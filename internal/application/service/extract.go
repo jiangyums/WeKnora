@@ -376,17 +376,9 @@ func (s *ChunkExtractService) Handle(ctx context.Context, t *asynq.Task) error {
 		},
 	}
 	extractor := chatpipeline.NewExtractor(chatModel, template)
-	// Circuit breaker: while the upstream model is rate limiting, release the
-	// task back to the queue with a retry delay tied to the shared cooldown
-	// instead of letting every worker keep hammering the endpoint.
-	if wait := s.rateGate.remaining(ctx); wait > 0 {
-		handleErr = s.rateGate.deferError("graph extraction paused by rate-limit gate", wait)
-		graphOut["skipped"] = "rate_limit_gate"
-		return handleErr
-	}
-	// Unconditional pacing: at most one graph extraction call per 1.5s
-	// across all workers, regardless of how previous calls were answered.
-	s.rateGate.acquire(ctx)
+	// Rate limiting is handled per model/key slot by the background model pool
+	// (1.5s cooldown per slot, exponential per-slot backoff on 4xx/5xx), so
+	// multiple models can extract concurrently instead of one global 1.5s gate.
 	graph, err := extractor.Extract(ctx, chunk.Content)
 	if errors.Is(err, chatpipeline.ErrModelDeclined) {
 		// The model answered in prose (e.g. declined a table-of-contents
@@ -397,14 +389,9 @@ func (s *ChunkExtractService) Handle(ctx context.Context, t *asynq.Task) error {
 		return nil
 	}
 	if err != nil {
-		if isLikelyRateLimitError(err) {
-			handleErr = s.rateGate.trippedError(ctx, err)
-			return handleErr
-		}
 		handleErr = err
 		return err
 	}
-	s.rateGate.reset(ctx)
 
 	chunk, err = s.chunkRepo.GetChunkByID(ctx, p.TenantID, p.ChunkID)
 	if errors.Is(err, repository.ErrChunkNotFound) {

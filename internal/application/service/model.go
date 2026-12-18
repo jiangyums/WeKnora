@@ -770,11 +770,40 @@ func (s *modelService) GetChatModel(ctx context.Context, modelId string) (chat.C
 
 	logger.Infof(ctx, "Getting chat model: %s, source: %s", model.Name, model.Source)
 
+	// Background workers draw from the workspace's chat model pool (all active
+	// KnowledgeQA models, one slot per key) instead of pinning every task to
+	// the requested model.
+	if s.useModelPool(ctx, tenantID) {
+		if pooled, ok := s.newModelPoolChat(ctx, tenantID, model); ok {
+			return pooled, nil
+		}
+	}
+
 	chatModel, err := s.rawChat(ctx, model)
 	if err != nil {
 		return nil, err
 	}
 	return s.governance.Chat(ctx, tenantID, model, chatModel, s.rawChat), nil
+}
+
+// rawChatWithKey builds a raw chat client for one specific API key without
+// touching the single-model key pool. The caller's model value is not mutated.
+func (s *modelService) rawChatWithKey(ctx context.Context, model *types.Model, apiKey string) (chat.Chat, error) {
+	m := *model
+	params := model.Parameters
+	params.APIKey = apiKey
+	m.Parameters = params
+
+	appID, appSecret := s.resolveWeKnoraCloudCredentials(ctx, &m.Parameters)
+	chatModel, err := chat.NewChat(chat.ConfigFromModel(&m, appID, appSecret), s.ollamaService)
+	if err != nil {
+		logger.ErrorWithFields(ctx, err, map[string]interface{}{
+			"model_id":   model.ID,
+			"model_name": model.Name,
+		})
+		return nil, err
+	}
+	return chatModel, nil
 }
 
 func (s *modelService) rawChat(ctx context.Context, model *types.Model) (chat.Chat, error) {
@@ -797,21 +826,8 @@ func (s *modelService) rawChat(ctx context.Context, model *types.Model) (chat.Ch
 	if apiKey == "" {
 		apiKey = model.Parameters.APIKey
 	}
-	// 2) 暂时覆盖模型的 APIKey，使 ConfigFromModel 读取到正确的 key
-	origAPIKey := model.Parameters.APIKey
-	model.Parameters.APIKey = apiKey
-	defer func() {
-		// 恢复原始 key，防止对后续模型调用产生影响
-		model.Parameters.APIKey = origAPIKey
-	}()
-
-	appID, appSecret := s.resolveWeKnoraCloudCredentials(ctx, &model.Parameters)
-	chatModel, err := chat.NewChat(chat.ConfigFromModel(model, appID, appSecret), s.ollamaService)
+	chatModel, err := s.rawChatWithKey(ctx, model, apiKey)
 	if err != nil {
-		logger.ErrorWithFields(ctx, err, map[string]interface{}{
-			"model_id":   model.ID,
-			"model_name": model.Name,
-		})
 		return nil, err
 	}
 

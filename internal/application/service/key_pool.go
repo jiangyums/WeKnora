@@ -2,12 +2,14 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Tencent/WeKnora/internal/models/api"
 	"github.com/Tencent/WeKnora/internal/models/chat"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/redis/go-redis/v9"
@@ -206,6 +208,10 @@ var httpStatusRe = regexp.MustCompile(`status (\d{3})`)
 func httpStatusFromErr(err error) int {
 	if err == nil {
 		return 0
+	}
+	var httpErr *api.HTTPError
+	if errors.As(err, &httpErr) && httpErr != nil {
+		return httpErr.StatusCode
 	}
 	m := httpStatusRe.FindStringSubmatch(err.Error())
 	if m == nil {

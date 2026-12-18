@@ -299,29 +299,16 @@ func (s *ChunkExtractService) ProcessChunkBatchExtract(ctx context.Context, t *a
 		sb.WriteString(c.Content)
 		sb.WriteString("\n\n")
 	}
-	// Circuit breaker: while the shared gate is open, do not call the model;
-	// return a retryable error that asynqRetryDelayFunc schedules after the
-	// cooldown expires.
-	if wait := s.rateGate.remaining(ctx); wait > 0 {
-		logger.Warnf(ctx, "graph batch extract: batch %d deferred, gate open for %s", p.BatchIndex, wait.Round(time.Second))
-		return s.rateGate.deferError("graph extraction paused by rate-limit gate", wait)
-	}
-	// Unconditional pacing: at most one graph extraction call per 1.5s
-	// across all workers, regardless of how previous calls were answered.
-	s.rateGate.acquire(ctx)
+	// Rate limiting is handled per model/key slot by the background model pool
+	// (1.5s cooldown per slot, exponential per-slot backoff on 4xx/5xx).
 	graph, err := extractor.Extract(ctx, sb.String())
 	if errors.Is(err, chatpipeline.ErrModelDeclined) {
 		logger.Warnf(ctx, "graph batch extract: model declined batch %d, skipping", p.BatchIndex)
 		return nil
 	}
 	if err != nil {
-		if isLikelyRateLimitError(err) {
-			logger.Warnf(ctx, "graph batch extract: batch %d rate limited, opening circuit: %v", p.BatchIndex, err)
-			return s.rateGate.trippedError(ctx, err)
-		}
 		return fmt.Errorf("graph extraction failed: %w", err)
 	}
-	s.rateGate.reset(ctx)
 
 	// Attribute each node to the chunks whose prose mentions it; fall back to
 	// the whole batch when no chunk mentions the name.
