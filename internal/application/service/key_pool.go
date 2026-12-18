@@ -32,8 +32,8 @@ var acquireScript = redis.NewScript(`
 
 	local function key_available(idx, last)
 		-- 处于退避中的 key 直接跳过
-		local until = redis.call('HGET', bk_key, idx)
-		if until and tonumber(until) > now then
+		local bk_until = redis.call('HGET', bk_key, idx)
+		if bk_until and tonumber(bk_until) > now then
 			return false
 		end
 		return (now - (tonumber(last) or 0)) >= min_gap
@@ -229,6 +229,11 @@ func (p *pooledChat) Chat(ctx context.Context, messages []chat.Message, opts *ch
 	resp, err := p.inner.Chat(ctx, messages, opts)
 	p.tripOnError(ctx, err)
 	return resp, err
+}
+
+// GetModelID 透传底层 client 的模型 ID。
+func (p *pooledChat) GetModelID() string {
+	return p.inner.GetModelID()
 }
 
 func (p *pooledChat) ChatStream(ctx context.Context, messages []chat.Message, opts *chat.ChatOptions) (<-chan types.StreamResponse, error) {
