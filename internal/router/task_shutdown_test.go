@@ -28,6 +28,13 @@ type (
 	}
 )
 
+// ProcessChunkBatchExtract satisfies interfaces.ChunkExtractTaskHandler, which
+// the 4-arg stubTaskHandler is also used as. Backfill-style batches are a no-op
+// for these router wiring tests.
+func (stubTaskHandler) ProcessChunkBatchExtract(context.Context, *asynq.Task) error {
+	return nil
+}
+
 type stubTaskMemory struct {
 	interfaces.MemoryService
 	onHandle func(context.Context, *asynq.Task) error
