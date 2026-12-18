@@ -236,6 +236,11 @@ func (p *pooledChat) GetModelID() string {
 	return p.inner.GetModelID()
 }
 
+// GetModelName 透传底层 client 的模型名。
+func (p *pooledChat) GetModelName() string {
+	return p.inner.GetModelName()
+}
+
 func (p *pooledChat) ChatStream(ctx context.Context, messages []chat.Message, opts *chat.ChatOptions) (<-chan types.StreamResponse, error) {
 	ch, err := p.inner.ChatStream(ctx, messages, opts)
 	p.tripOnError(ctx, err)
