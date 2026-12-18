@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -38,11 +39,15 @@ import (
 const (
 	modelPoolKeyPrefix = "weknora:modelpool"
 	modelPoolMinGap    = 1500 * time.Millisecond
+	// modelPoolLeaseTTL bounds how long a slot stays marked in-flight if its
+	// caller crashes; live calls refresh the lease through a heartbeat.
+	modelPoolLeaseTTL = 2 * time.Minute
+	modelPoolPollWait = 250 * time.Millisecond
 )
 
-func modelPoolRedisKeys(tenantID uint64) (poolKey, backoffKey, strikesKey string) {
+func modelPoolRedisKeys(tenantID uint64) (poolKey, backoffKey, strikesKey, activeKey string) {
 	base := fmt.Sprintf("%s:%d", modelPoolKeyPrefix, tenantID)
-	return base, base + ":bk", base + ":bks"
+	return base, base + ":bk", base + ":bks", base + ":act"
 }
 
 // modelPoolSlot is one dispatchable model/key pair.
@@ -79,59 +84,94 @@ func buildModelPoolSlots(models []*types.Model) []modelPoolSlot {
 	return slots
 }
 
-// modelPoolAcquireScript atomically picks a ready slot (not cooling down, not
-// in backoff) and records the dispatch timestamp. Among ready slots it picks
-// the least recently used one so load rotates across models.
+// modelPoolAcquireScript atomically picks a ready slot (not in flight, not
+// cooling down, not in backoff) and records the dispatch timestamp plus an
+// in-flight lease. Among ready slots it picks the least recently used one so
+// load rotates across models. Slots that are currently processing a call are
+// skipped instead of piling waiters behind a slow model/key.
 //
 // KEYS[1] = pool hash (slot -> last_used_ms)
 // KEYS[2] = backoff hash (slot -> backoff_until_ms)
-// ARGV[1] = now_ms, ARGV[2] = min_gap_ms, ARGV[3..] = slot IDs
+// KEYS[3] = active zset (slot -> lease_expiry_ms)
+// ARGV[1] = now_ms, ARGV[2] = min_gap_ms, ARGV[3] = lease_ms,
+// ARGV[4..] = slot IDs
 //
 // Returns {1, slot} on success, {0, wait_ms} when every slot is unavailable,
 // or {2, 0} when no slots were supplied.
 var modelPoolAcquireScript = redis.NewScript(`
 local pool_key = KEYS[1]
 local bk_key = KEYS[2]
+local act_key = KEYS[3]
 local now = tonumber(ARGV[1])
 local min_gap = tonumber(ARGV[2])
+local lease_ms = tonumber(ARGV[3])
+
+redis.call('ZREMRANGEBYSCORE', act_key, '-inf', now)
 
 local chosen = nil
 local chosen_last = nil
 local earliest = nil
 
-for i = 3, #ARGV do
+for i = 4, #ARGV do
 	local slot = ARGV[i]
-	local last = tonumber(redis.call('HGET', pool_key, slot) or '0') or 0
-	local ready = last + min_gap
-	local bk = redis.call('HGET', bk_key, slot)
-	if bk then
-		local bk_until = tonumber(bk) or 0
-		if bk_until > ready then
-			ready = bk_until
+	local active = redis.call('ZSCORE', act_key, slot)
+	if not active then
+		local last = tonumber(redis.call('HGET', pool_key, slot) or '0') or 0
+		local ready = last + min_gap
+		local bk = redis.call('HGET', bk_key, slot)
+		if bk then
+			local bk_until = tonumber(bk) or 0
+			if bk_until > ready then
+				ready = bk_until
+			end
 		end
-	end
-	if now >= ready then
-		if chosen == nil or last < chosen_last then
-			chosen = slot
-			chosen_last = last
+		if now >= ready then
+			if chosen == nil or last < chosen_last then
+				chosen = slot
+				chosen_last = last
+			end
+		elseif earliest == nil or ready < earliest then
+			earliest = ready
 		end
-	elseif earliest == nil or ready < earliest then
-		earliest = ready
 	end
 end
 
 if chosen ~= nil then
 	redis.call('HSET', pool_key, chosen, now)
+	redis.call('ZADD', act_key, now + lease_ms, chosen)
+	redis.call('PEXPIRE', act_key, lease_ms * 2)
 	return {1, chosen}
 end
 if earliest == nil then
-	return {2, 0}
+	return {0, 250}
 end
 local wait = earliest - now
 if wait < 0 then
 	wait = 0
 end
 return {0, wait}
+`)
+
+// modelPoolReleaseScript clears a slot's in-flight lease once the call returns.
+//
+// KEYS[1] = active zset, ARGV[1] = slot ID
+var modelPoolReleaseScript = redis.NewScript(`
+redis.call('ZREM', KEYS[1], ARGV[1])
+return 1
+`)
+
+// modelPoolHeartbeatScript extends a live slot lease. ZADD XX never recreates
+// a member that was already released; PEXPIRE keeps the zset alive for long
+// calls even if no other caller touches the pool.
+//
+// KEYS[1] = active zset, ARGV[1] = slot ID, ARGV[2] = new lease_expiry_ms,
+// ARGV[3] = key_ttl_ms
+var modelPoolHeartbeatScript = redis.NewScript(`
+if redis.call('ZSCORE', KEYS[1], ARGV[1]) then
+	redis.call('ZADD', KEYS[1], ARGV[2], ARGV[1])
+	redis.call('PEXPIRE', KEYS[1], ARGV[3])
+end
+return 1
 `)
 
 // modelPoolTripScript puts one slot into exponential backoff (1m, 2m, 4m ...
@@ -186,15 +226,16 @@ func luaInt64(v interface{}) (int64, bool) {
 	}
 }
 
-// acquireModelPoolSlot blocks until one slot is ready or ctx ends.
+// acquireModelPoolSlot blocks until one slot is ready or ctx ends. On success
+// it also returns a release func that clears the slot's in-flight lease.
 func acquireModelPoolSlot(
 	ctx context.Context, rdb *redis.Client, tenantID uint64, slots []modelPoolSlot,
-) (modelPoolSlot, error) {
+) (modelPoolSlot, func(), error) {
 	if len(slots) == 0 {
-		return modelPoolSlot{}, errNoModelPoolSlots
+		return modelPoolSlot{}, func() {}, errNoModelPoolSlots
 	}
-	poolKey, bkKey, _ := modelPoolRedisKeys(tenantID)
-	keys := []string{poolKey, bkKey}
+	poolKey, bkKey, _, actKey := modelPoolRedisKeys(tenantID)
+	keys := []string{poolKey, bkKey, actKey}
 	slotIDs := make([]interface{}, 0, len(slots))
 	for _, s := range slots {
 		slotIDs = append(slotIDs, s.slotID)
@@ -202,34 +243,38 @@ func acquireModelPoolSlot(
 
 	for {
 		if err := ctx.Err(); err != nil {
-			return modelPoolSlot{}, err
+			return modelPoolSlot{}, func() {}, err
 		}
-		args := make([]interface{}, 0, 2+len(slotIDs))
-		args = append(args, time.Now().UnixMilli(), modelPoolMinGap.Milliseconds())
+		args := make([]interface{}, 0, 3+len(slotIDs))
+		args = append(args,
+			time.Now().UnixMilli(),
+			modelPoolMinGap.Milliseconds(),
+			modelPoolLeaseTTL.Milliseconds(),
+		)
 		args = append(args, slotIDs...)
 		res, err := modelPoolAcquireScript.Run(ctx, rdb, keys, args...).Result()
 		if err != nil {
-			return modelPoolSlot{}, fmt.Errorf("model pool acquire: %w", err)
+			return modelPoolSlot{}, func() {}, fmt.Errorf("model pool acquire: %w", err)
 		}
 		arr, ok := res.([]interface{})
 		if !ok || len(arr) < 2 {
-			return modelPoolSlot{}, fmt.Errorf("model pool acquire: unexpected result %T", res)
+			return modelPoolSlot{}, func() {}, fmt.Errorf("model pool acquire: unexpected result %T", res)
 		}
 		status, ok := luaNumber(arr[0])
 		if !ok {
-			return modelPoolSlot{}, fmt.Errorf("model pool acquire: unexpected status %v", arr[0])
+			return modelPoolSlot{}, func() {}, fmt.Errorf("model pool acquire: unexpected status %v", arr[0])
 		}
 		switch status {
 		case 1:
 			slotID, _ := arr[1].(string)
 			for _, s := range slots {
 				if s.slotID == slotID {
-					return s, nil
+					return s, releaseModelPoolSlotFunc(rdb, tenantID, slotID), nil
 				}
 			}
-			return modelPoolSlot{}, fmt.Errorf("model pool acquire: unknown slot %q", slotID)
+			return modelPoolSlot{}, func() {}, fmt.Errorf("model pool acquire: unknown slot %q", slotID)
 		case 2:
-			return modelPoolSlot{}, errNoModelPoolSlots
+			return modelPoolSlot{}, func() {}, errNoModelPoolSlots
 		default:
 			waitMS, _ := luaInt64(arr[1])
 			wait := time.Duration(waitMS) * time.Millisecond
@@ -245,11 +290,58 @@ func acquireModelPoolSlot(
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-				return modelPoolSlot{}, ctx.Err()
+				return modelPoolSlot{}, func() {}, ctx.Err()
 			case <-timer.C:
 			}
 		}
 	}
+}
+
+// releaseModelPoolSlotFunc returns an idempotent release func that clears the
+// slot's active lease using a detached context (so cancellation still frees it).
+func releaseModelPoolSlotFunc(rdb *redis.Client, tenantID uint64, slotID string) func() {
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			if rdb == nil {
+				return
+			}
+			_, _, _, actKey := modelPoolRedisKeys(tenantID)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = modelPoolReleaseScript.Run(ctx, rdb, []string{actKey}, slotID).Err()
+		})
+	}
+}
+
+// startModelPoolHeartbeat keeps a slot's in-flight lease fresh for the duration
+// of a long provider call. The returned stop func is safe to call repeatedly.
+func startModelPoolHeartbeat(rdb *redis.Client, tenantID uint64, slotID string) func() {
+	if rdb == nil {
+		return func() {}
+	}
+	_, _, _, actKey := modelPoolRedisKeys(tenantID)
+	done := make(chan struct{})
+	var once sync.Once
+	go func() {
+		ticker := time.NewTicker(modelPoolLeaseTTL / 4)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_ = modelPoolHeartbeatScript.Run(ctx, rdb, []string{actKey},
+					slotID,
+					time.Now().Add(modelPoolLeaseTTL).UnixMilli(),
+					(modelPoolLeaseTTL * 2).Milliseconds(),
+				).Err()
+				cancel()
+			}
+		}
+	}()
+	return func() { once.Do(func() { close(done) }) }
 }
 
 // tripModelPoolSlot records a failure and returns the applied backoff/strikes.
@@ -259,7 +351,7 @@ func tripModelPoolSlot(
 	if rdb == nil {
 		return 0, 0
 	}
-	_, bkKey, bksKey := modelPoolRedisKeys(tenantID)
+	_, bkKey, bksKey, _ := modelPoolRedisKeys(tenantID)
 	res, err := modelPoolTripScript.Run(ctx, rdb, []string{bkKey, bksKey}, slotID, time.Now().UnixMilli()).Result()
 	if err != nil {
 		return 0, 0
@@ -278,7 +370,7 @@ func resetModelPoolSlot(ctx context.Context, rdb *redis.Client, tenantID uint64,
 	if rdb == nil {
 		return
 	}
-	_, bkKey, bksKey := modelPoolRedisKeys(tenantID)
+	_, bkKey, bksKey, _ := modelPoolRedisKeys(tenantID)
 	_ = modelPoolResetScript.Run(ctx, rdb, []string{bkKey, bksKey}, slotID).Err()
 }
 
@@ -359,24 +451,33 @@ func (p *modelPoolChat) buildFallbackChat(ctx context.Context) (chat.Chat, error
 
 // prepare selects a slot and builds a governed client for that slot's model.
 // Redis failures fail open to the requested model via the normal rawChat path.
-func (p *modelPoolChat) prepare(ctx context.Context) (modelPoolSlot, chat.Chat, bool, error) {
-	slot, err := acquireModelPoolSlot(ctx, p.svc.rdb, p.tenantID, p.slots)
+// On a pooled result the release func must be called when the call completes.
+func (p *modelPoolChat) prepare(ctx context.Context) (modelPoolSlot, chat.Chat, bool, func(), error) {
+	slot, releaseActive, err := acquireModelPoolSlot(ctx, p.svc.rdb, p.tenantID, p.slots)
 	if err != nil {
 		if ctx.Err() != nil {
-			return modelPoolSlot{}, nil, false, ctx.Err()
+			return modelPoolSlot{}, nil, false, func() {}, ctx.Err()
 		}
 		logger.Warnf(ctx, "[ModelPool] acquire failed, falling back to model %s: %v", p.requested.ID, err)
 		c, ferr := p.buildFallbackChat(ctx)
-		return modelPoolSlot{}, c, false, ferr
+		return modelPoolSlot{}, c, false, func() {}, ferr
+	}
+	stopHeartbeat := startModelPoolHeartbeat(p.svc.rdb, p.tenantID, slot.slotID)
+	release := func() {
+		stopHeartbeat()
+		releaseActive()
 	}
 	logger.Infof(ctx, "[ModelPool] tenant=%d slot=%s model=%s name=%s",
 		p.tenantID, slot.slotID, slot.model.ID, slot.model.Name)
 	c, err := p.buildSlotChat(ctx, slot)
 	if err != nil {
-		p.observe(ctx, slot, true, err)
-		return slot, nil, true, err
+		release()
+		obsCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		p.observe(obsCtx, slot, true, err)
+		cancel()
+		return slot, nil, true, func() {}, err
 	}
-	return slot, c, true, nil
+	return slot, c, true, release, nil
 }
 
 // observe records the outcome of a pooled call: success clears strikes, while
@@ -400,35 +501,50 @@ func (p *modelPoolChat) observe(ctx context.Context, slot modelPoolSlot, pooled 
 func (p *modelPoolChat) Chat(
 	ctx context.Context, messages []chat.Message, opts *chat.ChatOptions,
 ) (*types.ChatResponse, error) {
-	slot, client, pooled, err := p.prepare(ctx)
+	slot, client, pooled, release, err := p.prepare(ctx)
 	if err != nil {
 		return nil, err
 	}
 	resp, err := client.Chat(ctx, messages, opts)
-	p.observe(ctx, slot, pooled, err)
+	release()
+	obsCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	p.observe(obsCtx, slot, pooled, err)
+	cancel()
 	return resp, err
 }
 
 func (p *modelPoolChat) ChatStream(
 	ctx context.Context, messages []chat.Message, opts *chat.ChatOptions,
 ) (<-chan types.StreamResponse, error) {
-	slot, client, pooled, err := p.prepare(ctx)
+	slot, client, pooled, release, err := p.prepare(ctx)
 	if err != nil {
 		return nil, err
 	}
 	ch, err := client.ChatStream(ctx, messages, opts)
 	if err != nil {
-		p.observe(ctx, slot, pooled, err)
+		release()
+		obsCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		p.observe(obsCtx, slot, pooled, err)
+		cancel()
 		return ch, err
 	}
 	if ch == nil {
-		p.observe(ctx, slot, pooled, nil)
+		release()
+		obsCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		p.observe(obsCtx, slot, pooled, nil)
+		cancel()
 		return ch, nil
 	}
 	out := make(chan types.StreamResponse)
 	go func() {
 		defer close(out)
 		var callErr error
+		defer func() {
+			release()
+			obsCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			defer cancel()
+			p.observe(obsCtx, slot, pooled, callErr)
+		}()
 		for ev := range ch {
 			if callErr == nil && ev.StreamCause != nil {
 				callErr = ev.StreamCause
@@ -443,9 +559,6 @@ func (p *modelPoolChat) ChatStream(
 				return
 			}
 		}
-		obsCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-		defer cancel()
-		p.observe(obsCtx, slot, pooled, callErr)
 	}()
 	return out, nil
 }
