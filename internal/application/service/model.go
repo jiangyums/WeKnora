@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -781,12 +782,14 @@ func (s *modelService) rawChat(ctx context.Context, model *types.Model) (chat.Ch
 	//    否则回退到单 key（APIKey）。pool 为空或全部分冷却时阻塞等待
 	//    （bounded wait），超时后回退到单 key。
 	var apiKey string
+	var poolIdx string // 构造时绑定的 key idx（空 = 未走池）
 	if s.rdb != nil && len(model.Parameters.APIKeys) > 0 {
 		_ = EnsureKeyPoolInitialized(ctx, s.rdb, model.ID, len(model.Parameters.APIKeys))
 		keyID := acquireKeyWithWait(ctx, s.rdb, model.ID)
 		logger.Infof(ctx, "[KeyPool] model=%s pool=%d acquired=%q", model.ID, len(model.Parameters.APIKeys), keyID)
 		if idx, ok := mapKeyIDToIndex(keyID); ok && idx < len(model.Parameters.APIKeys) {
 			apiKey = model.Parameters.APIKeys[idx]
+			poolIdx = strconv.Itoa(idx)
 		}
 	} else if s.rdb != nil {
 		logger.Infof(ctx, "[KeyPool] model=%s skipped: no api_keys (single-key fallback)", model.ID)
@@ -812,6 +815,10 @@ func (s *modelService) rawChat(ctx context.Context, model *types.Model) (chat.Ch
 		return nil, err
 	}
 
+	// 3) 走池的 client 包一层：调用命中 4xx/5xx 时该 key 单独指数退避
+	if poolIdx != "" && s.rdb != nil {
+		return &pooledChat{inner: chatModel, modelID: model.ID, rdb: s.rdb, idx: poolIdx}, nil
+	}
 	return chatModel, nil
 }
 
