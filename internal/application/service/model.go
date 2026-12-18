@@ -784,9 +784,12 @@ func (s *modelService) rawChat(ctx context.Context, model *types.Model) (chat.Ch
 	if s.rdb != nil && len(model.Parameters.APIKeys) > 0 {
 		_ = EnsureKeyPoolInitialized(ctx, s.rdb, model.ID, len(model.Parameters.APIKeys))
 		keyID := acquireKeyWithWait(ctx, s.rdb, model.ID)
+		logger.Infof(ctx, "[KeyPool] model=%s pool=%d acquired=%q", model.ID, len(model.Parameters.APIKeys), keyID)
 		if idx, ok := mapKeyIDToIndex(keyID); ok && idx < len(model.Parameters.APIKeys) {
 			apiKey = model.Parameters.APIKeys[idx]
 		}
+	} else if s.rdb != nil {
+		logger.Infof(ctx, "[KeyPool] model=%s skipped: no api_keys (single-key fallback)", model.ID)
 	}
 	if apiKey == "" {
 		apiKey = model.Parameters.APIKey
