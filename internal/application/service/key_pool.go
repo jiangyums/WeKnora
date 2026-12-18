@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -49,7 +48,6 @@ var keyPoolLuaScript = redis.NewScript(`
 func acquireKeyFromPool(ctx context.Context, rdb *redis.Client, modelID string) (string, error) {
 	poolKey := fmt.Sprintf("weknora:keypool:%s", modelID)
 	now := time.Now().UnixMilli()
-	before, _ := rdb.HGetAll(ctx, poolKey).Result()
 	// 尝试挑选 key
 	res := keyPoolLuaScript.Run(ctx, rdb, []string{poolKey}, now, 1500)
 	if res.Err() != nil {
@@ -59,7 +57,6 @@ func acquireKeyFromPool(ctx context.Context, rdb *redis.Client, modelID string) 
 	if err != nil {
 		return "", fmt.Errorf("redis acquire key result error: %w", err)
 	}
-	logger.Infof(ctx, "[KeyPool] acquire debug: now=%d before=%v raw=%v", now, before, raw)
 	arr, ok := raw.([]interface{})
 	if !ok || len(arr) < 2 {
 		return "", fmt.Errorf("unexpected acquire key result")
@@ -79,20 +76,27 @@ func acquireKeyFromPool(ctx context.Context, rdb *redis.Client, modelID string) 
 	return keyID, nil
 }
 
+// ensurePoolScript 为缺失的 idx 补初始值 0，已存在的 idx（带冷却时间戳）不动。
+// HSETNX = hash set if not exist：真正的幂等初始化。
+var ensurePoolScript = redis.NewScript(`
+	local pool_key = KEYS[1]
+	local count = tonumber(ARGV[1])
+	for i = 0, count - 1 do
+		redis.call('HSETNX', pool_key, i, '0')
+	end
+	return count
+`)
+
 // EnsureKeyPoolInitialized 确保 pool hash 覆盖 idx 0..keyCount-1。
-// hash 不存在时整池初始化；已存在时补齐新增的 idx（key 数量增长场景），
+// hash 不存在时整池初始化；已存在时只补齐新增的 idx（key 数量增长场景），
 // 已有的 idx 及其 last_used 时间戳保持不变（不重置冷却）。
+// 注意：不能用 pipeline HSet —— HSet 是覆盖语义，会把已有冷却时间戳清零。
 func EnsureKeyPoolInitialized(ctx context.Context, rdb *redis.Client, modelID string, keyCount int) error {
 	if keyCount <= 0 {
 		return nil
 	}
 	poolKey := fmt.Sprintf("weknora:keypool:%s", modelID)
-	pipe := rdb.Pipeline()
-	for i := 0; i < keyCount; i++ {
-		// HSET 是幂等的：字段已存在时不覆盖值，只新增缺失字段
-		pipe.HSet(ctx, poolKey, strconv.Itoa(i), "0")
-	}
-	if _, err := pipe.Exec(ctx); err != nil {
+	if err := ensurePoolScript.Run(ctx, rdb, []string{poolKey}, keyCount).Err(); err != nil {
 		return fmt.Errorf("redis init pool error: %w", err)
 	}
 	return nil
