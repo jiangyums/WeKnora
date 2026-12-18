@@ -79,7 +79,10 @@ func (r *shortfallReleaseRepo) FinalizeSubtask(ctx context.Context, id string, a
 // remaining slot has no other owner.
 func TestKnowledgePostProcessShortfallReleaseContinuesPastFailure(t *testing.T) {
 	// NEO4J off: the two planned graph-extract slots are never enqueued.
+	// Force the legacy per-chunk path so the shortfall is two slots and the
+	// release loop's "continue past a failed release" behavior is exercised.
 	t.Setenv("NEO4J_ENABLE", "false")
+	t.Setenv("WEKNORA_GRAPH_BATCH_SIZE", "1")
 	const knowledgeID = "knowledge-shortfall"
 	const kbID = "kb-shortfall"
 	repo := &shortfallReleaseRepo{

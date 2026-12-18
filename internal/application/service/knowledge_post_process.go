@@ -255,9 +255,15 @@ func (s *KnowledgePostProcessService) Handle(ctx context.Context, task *asynq.Ta
 	// must match exactly how many batch tasks we enqueue below.
 	questionBatchCount := (len(questionChunks) + questionGenChunkBatchSize - 1) / questionGenChunkBatchSize
 
-	graphChunkCount := 0
+	graphBatchSize := graphExtractBatchSize()
+	graphSubtaskCount := 0
 	if eff.GraphEnabled {
-		graphChunkCount = len(graphChunks)
+		if graphBatchSize > 1 {
+			// One subtask per batch of graphBatchSize chunks.
+			graphSubtaskCount = (len(graphChunks) + graphBatchSize - 1) / graphBatchSize
+		} else {
+			graphSubtaskCount = len(graphChunks)
+		}
 	}
 	expectedSubtasks := 0
 	if willSpawnSummary {
@@ -267,7 +273,7 @@ func (s *KnowledgePostProcessService) Handle(ctx context.Context, task *asynq.Ta
 	if willSpawnWiki {
 		expectedSubtasks++
 	}
-	expectedSubtasks += graphChunkCount
+	expectedSubtasks += graphSubtaskCount
 
 	// enteredFinalizing is set only when the processing-to-finalizing handoff
 	// actually seeded the counter. For Wiki-enabled knowledge, that handoff
@@ -424,20 +430,40 @@ func (s *KnowledgePostProcessService) Handle(ctx context.Context, task *asynq.Ta
 		)
 	}
 
-	// 5. Spawn Graph RAG Tasks — only when graph indexing is enabled in IndexingStrategy
+	// 5. Spawn Graph RAG Tasks — only when graph indexing is enabled in IndexingStrategy.
+	//    With graphBatchSize > 1 each task carries that many chunks and owns one
+	//    finalizing slot, so the counter counts batches, not chunks.
 	enqueuedGraphCount := 0
-	if graphChunkCount > 0 {
+	if graphSubtaskCount > 0 {
 		logger.Infof(ctx,
-			"[KnowledgePostProcess] Spawning Graph RAG extract tasks for %d text/OCR chunks (of %d text-like)",
-			len(graphChunks), len(textChunks))
-		for i, chunk := range graphChunks {
-			ok, err := NewChunkExtractTask(ctx, s.taskEnqueuer, payload.TenantID, chunk.ID, kb.SummaryModelID,
-				payload.KnowledgeID, attempt, i)
-			if err != nil {
-				logger.Errorf(ctx, "[KnowledgePostProcess] Failed to create chunk extract task for %s: %v", chunk.ID, err)
+			"[KnowledgePostProcess] Spawning Graph RAG extract tasks for %d text/OCR chunks (of %d text-like), batch_size=%d",
+			len(graphChunks), len(textChunks), graphBatchSize)
+		if graphBatchSize > 1 {
+			for b := 0; b < graphSubtaskCount; b++ {
+				lo := b * graphBatchSize
+				hi := lo + graphBatchSize
+				if hi > len(graphChunks) {
+					hi = len(graphChunks)
+				}
+				ok, err := NewChunkBatchExtractTask(ctx, s.taskEnqueuer, payload.TenantID,
+					graphChunks[lo:hi], kb.SummaryModelID, payload.KnowledgeID, attempt, b, true)
+				if err != nil {
+					logger.Errorf(ctx, "[KnowledgePostProcess] Failed to create chunk extract batch %d: %v", b, err)
+				}
+				if ok {
+					enqueuedGraphCount++
+				}
 			}
-			if ok {
-				enqueuedGraphCount++
+		} else {
+			for i, chunk := range graphChunks {
+				ok, err := NewChunkExtractTask(ctx, s.taskEnqueuer, payload.TenantID, chunk.ID, kb.SummaryModelID,
+					payload.KnowledgeID, attempt, i)
+				if err != nil {
+					logger.Errorf(ctx, "[KnowledgePostProcess] Failed to create chunk extract task for %s: %v", chunk.ID, err)
+				}
+				if ok {
+					enqueuedGraphCount++
+				}
 			}
 		}
 	}
@@ -478,7 +504,7 @@ func (s *KnowledgePostProcessService) Handle(ctx context.Context, task *asynq.Ta
 	// "finalizing". The bound is per-call (matches the helper) so a wedged
 	// connection can't pin the goroutine for the whole serial loop.
 	if enteredFinalizing {
-		plannedOwned := questionBatchCount + graphChunkCount
+		plannedOwned := questionBatchCount + graphSubtaskCount
 		if willSpawnSummary {
 			plannedOwned++
 		}

@@ -293,6 +293,11 @@ type ExtractChunkBatchPayload struct {
 	KnowledgeID string   `json:"knowledge_id"`
 	Attempt     int      `json:"attempt,omitempty"`
 	BatchIndex  int      `json:"batch_index,omitempty"`
+	// DrainsSubtask marks a batch task that owns exactly one postprocess
+	// finalizing slot (the main parse flow). Backfill batches leave it false:
+	// they re-run extraction over an already-finished document and must not
+	// decrement the counter, which is no longer seeded for them.
+	DrainsSubtask bool `json:"drains_subtask,omitempty"`
 }
 
 // ExtractChunkPayload represents the extract chunk task payload

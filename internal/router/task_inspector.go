@@ -93,6 +93,7 @@ var taskTypesForKnowledgeCancel = map[string]struct{}{
 	types.TypeQuestionGeneration:   {},
 	types.TypeSummaryGeneration:    {},
 	types.TypeChunkExtract:         {},
+	types.TypeChunkExtractBatch:    {},
 }
 
 // listPageSize caps each Redis LIST call. Asynq pages tasks, so we

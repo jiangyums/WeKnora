@@ -70,7 +70,7 @@ func TestKnowledgePostProcessOptionalSummary(t *testing.T) {
 			name:      "disabled preserves graph extraction",
 			summary:   processConfigBoolPtr(false),
 			graph:     true,
-			wantTasks: []string{types.TypeChunkExtract},
+			wantTasks: []string{types.TypeChunkExtractBatch},
 		},
 		{
 			name:      "disabled preserves wiki generation",

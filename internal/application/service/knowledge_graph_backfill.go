@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -21,7 +22,36 @@ import (
 	secutils "github.com/Tencent/WeKnora/internal/utils"
 )
 
-const graphBackfillBatchSize = 10
+// Graph extraction runs over batches of stored chunks: one chunk:extract_batch
+// task (and one LLM call) covers graphExtractBatchSize() chunks, so a document
+// joins the knowledge graph with ~len(chunks)/batch_size LLM calls instead of one
+// call per chunk. The main postprocess fan-out and the graph backfill share this
+// knob so their cost model is identical.
+const (
+	graphExtractBatchSizeDefault = 8
+	graphExtractBatchSizeMin     = 1
+	graphExtractBatchSizeMax     = 20
+	graphExtractBatchSizeEnv     = "WEKNORA_GRAPH_BATCH_SIZE"
+)
+
+// graphExtractBatchSize resolves the per-call chunk batch size. 1 is the legacy
+// per-chunk task; larger values trade per-node attribution precision and retry
+// granularity for far fewer provider calls. Invalid or out-of-range values fall
+// back to the default.
+func graphExtractBatchSize() int {
+	raw := strings.TrimSpace(os.Getenv(graphExtractBatchSizeEnv))
+	if raw == "" {
+		return graphExtractBatchSizeDefault
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < graphExtractBatchSizeMin {
+		return graphExtractBatchSizeDefault
+	}
+	if n > graphExtractBatchSizeMax {
+		return graphExtractBatchSizeMax
+	}
+	return n
+}
 
 // ProcessKnowledgeListGraphBackfill fans the stored chunks of a knowledge
 // list out to the graph queue in BATCHES: one chunk:extract_batch task
@@ -101,17 +131,18 @@ func (s *knowledgeService) backfillKnowledgeGraph(ctx context.Context, knowledge
 	}
 	attempt := s.tracker().LatestAttempt(ctx, knowledgeID)
 
-	batches := (len(selected) + graphBackfillBatchSize - 1) / graphBackfillBatchSize
+	batchSize := graphExtractBatchSize()
+	batches := (len(selected) + batchSize - 1) / batchSize
 	enqueued := 0
 	var enqueueErrs []error
 	for b := 0; b < batches; b++ {
-		lo := b * graphBackfillBatchSize
-		hi := lo + graphBackfillBatchSize
+		lo := b * batchSize
+		hi := lo + batchSize
 		if hi > len(selected) {
 			hi = len(selected)
 		}
 		ok, err := NewChunkBatchExtractTask(ctx, s.task, tenantID, selected[lo:hi], modelID,
-			knowledge.ID, attempt, b)
+			knowledge.ID, attempt, b, false)
 		if err != nil {
 			enqueueErrs = append(enqueueErrs, fmt.Errorf("batch %d: %w", b, err))
 			continue
@@ -120,8 +151,8 @@ func (s *knowledgeService) backfillKnowledgeGraph(ctx context.Context, knowledge
 			enqueued++
 		}
 	}
-	logger.Infof(ctx, "Graph backfill: knowledge %s selected=%d batches=%d enqueued=%d model=%s attempt=%d",
-		knowledge.ID, len(selected), batches, enqueued, modelID, attempt)
+	logger.Infof(ctx, "Graph backfill: knowledge %s selected=%d batch_size=%d batches=%d enqueued=%d model=%s attempt=%d",
+		knowledge.ID, len(selected), batchSize, batches, enqueued, modelID, attempt)
 	if enqueued == 0 && batches > 0 {
 		return errors.Join(enqueueErrs...)
 	}
@@ -133,7 +164,7 @@ func (s *knowledgeService) backfillKnowledgeGraph(ctx context.Context, knowledge
 			grp := s.tracker().BeginSubSpan(ctx, parent, "postprocess.graph.backfill",
 				types.SpanKindSubSpan, types.JSONMap{
 					"total_batches": batches,
-					"batch_size":    graphBackfillBatchSize,
+					"batch_size":    batchSize,
 					"model_id":      modelID,
 				})
 			if grp != nil {
@@ -147,7 +178,10 @@ func (s *knowledgeService) backfillKnowledgeGraph(ctx context.Context, knowledge
 	return nil
 }
 
-// NewChunkBatchExtractTask enqueues one batch graph extraction task.
+// NewChunkBatchExtractTask enqueues one batch graph extraction task. When
+// drainsSubtask is true the batch owns one postprocess finalizing slot and the
+// handler decrements it on terminal exit (main parse flow); backfill passes
+// false because its document already finished and has no seeded counter.
 func NewChunkBatchExtractTask(
 	ctx context.Context,
 	client interfaces.TaskEnqueuer,
@@ -157,6 +191,7 @@ func NewChunkBatchExtractTask(
 	knowledgeID string,
 	attempt int,
 	batchIndex int,
+	drainsSubtask bool,
 ) (bool, error) {
 	if strings.ToLower(os.Getenv("NEO4J_ENABLE")) != "true" {
 		return false, nil
@@ -166,12 +201,13 @@ func NewChunkBatchExtractTask(
 		ids = append(ids, c.ID)
 	}
 	taskPayload := types.ExtractChunkBatchPayload{
-		TenantID:    tenantID,
-		ChunkIDs:    ids,
-		ModelID:     modelID,
-		KnowledgeID: knowledgeID,
-		Attempt:     attempt,
-		BatchIndex:  batchIndex,
+		TenantID:      tenantID,
+		ChunkIDs:      ids,
+		ModelID:       modelID,
+		KnowledgeID:   knowledgeID,
+		Attempt:       attempt,
+		BatchIndex:    batchIndex,
+		DrainsSubtask: drainsSubtask,
 	}
 	langfuse.InjectTracing(ctx, &taskPayload)
 	payload, err := json.Marshal(taskPayload)
@@ -193,7 +229,9 @@ func NewChunkBatchExtractTask(
 // chunks joined into a single text, then attributes each extracted entity to
 // the chunks whose prose actually mentions it (name containment; a node no
 // chunk mentions falls back to the whole batch). Writes the merged graph to
-// neo4j once. Backfill-only: it does not touch the finalizing counter.
+// neo4j once. When the payload carries DrainsSubtask (main parse flow) it also
+// releases exactly one postprocess finalizing slot on terminal exit; backfill
+// batches leave the flag false and never touch the counter.
 func (s *ChunkExtractService) ProcessChunkBatchExtract(ctx context.Context, t *asynq.Task) (handleErr error) {
 	var p types.ExtractChunkBatchPayload
 	if err := json.Unmarshal(t.Payload(), &p); err != nil {
@@ -203,12 +241,24 @@ func (s *ChunkExtractService) ProcessChunkBatchExtract(ctx context.Context, t *a
 	ctx = logger.WithRequestID(ctx, uuid.New().String())
 	ctx = logger.WithField(ctx, "extract_batch", p.BatchIndex)
 	ctx = context.WithValue(ctx, types.TenantIDContextKey, p.TenantID)
+	// One batch owns exactly one seeded slot (main parse flow). Backfill
+	// batches (DrainsSubtask=false) and superseded attempts never drain.
+	superseded := false
+	defer func() {
+		if !p.DrainsSubtask || p.KnowledgeID == "" || p.Attempt <= 0 {
+			return
+		}
+		finalizeSubtaskDetached(ctx, s.knowledgeRepo, p.KnowledgeID,
+			fmt.Sprintf("graph_batch[%d]", p.BatchIndex),
+			handleErr, superseded, isFinalAsynqAttempt(ctx), p.Attempt)
+	}()
 
 	if strings.ToLower(os.Getenv("NEO4J_ENABLE")) != "true" {
 		logger.Infof(ctx, "graph batch extract: NEO4J disabled, skipping")
 		return nil
 	}
 	if attemptSuperseded(ctx, s.tracker(), p.KnowledgeID, p.Attempt) {
+		superseded = true
 		logger.Infof(ctx, "graph batch extract: attempt %d superseded for %s, skipping",
 			p.Attempt, p.KnowledgeID)
 		return nil

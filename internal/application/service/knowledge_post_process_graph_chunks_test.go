@@ -234,8 +234,7 @@ func TestKnowledgePostProcessGraphEnqueueSelection(t *testing.T) {
 	assert.Equal(t, []string{"ocr-scanned", "text-prose"}, queue.extractChunkIDs)
 	assert.Equal(t, []string{
 		types.TypeSummaryGeneration,
-		types.TypeChunkExtract,
-		types.TypeChunkExtract,
+		types.TypeChunkExtractBatch,
 	}, queue.taskTypes)
-	assert.Equal(t, 3, repo.expectedSubtasks, "summary plus two graph extract slots")
+	assert.Equal(t, 2, repo.expectedSubtasks, "summary plus one batched graph extract slot")
 }
