@@ -250,7 +250,7 @@ func (s *Service) adjudicateTopics(
 	// Thinking off, for the reason given on completeExtraction. Silently
 	// getting nothing back here would send every rephrasing to its own row.
 	thinking := false
-	response, err := chatModel.Chat(ctx, []chat.Message{
+	response, err := chatModel.Chat(types.WithLLMCallMetadata(ctx, "memory_topic_resolve", ""), []chat.Message{
 		{Role: "system", Content: topicAdjudicationPrompt},
 		{Role: "user", Content: b.String()},
 	}, &chat.ChatOptions{

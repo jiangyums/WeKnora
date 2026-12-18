@@ -987,7 +987,7 @@ func (s *Service) completeExtraction(
 	ctx context.Context, chatModel chat.Chat, userPrompt string, budget int,
 ) (*types.ChatResponse, error) {
 	thinking := false
-	response, err := chatModel.Chat(ctx, []chat.Message{
+	response, err := chatModel.Chat(types.WithLLMCallMetadata(ctx, "memory_extraction", ""), []chat.Message{
 		{Role: "system", Content: extractionSystemPrompt},
 		{Role: "user", Content: userPrompt},
 	}, &chat.ChatOptions{
