@@ -167,6 +167,21 @@ for i = 4, #ARGV do
 		elseif earliest == nil or ready < earliest then
 			earliest = ready
 		end
+	else
+		-- In flight: it frees when its lease is released (a live call renews
+		-- the lease, so use the remaining lease as a bound). Counting it here
+		-- keeps a merely BUSY pool from being mistaken for an EXHAUSTED one
+		-- when every other slot is parked/cooling down.
+		local lease_until = tonumber(active)
+		if lease_until == nil or lease_until > now + lease_ms then
+			lease_until = now + lease_ms
+		end
+		if lease_until < now then
+			lease_until = now
+		end
+		if earliest == nil or lease_until < earliest then
+			earliest = lease_until
+		end
 	end
 end
 
