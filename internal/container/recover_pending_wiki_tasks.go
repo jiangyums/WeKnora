@@ -96,7 +96,9 @@ func recoverPendingWikiTasks(db *gorm.DB, task interfaces.TaskEnqueuer) {
 		opts := []asynq.Option{
 			asynq.Queue(types.QueueWiki),
 			asynq.MaxRetry(10), // keep aligned with the wiki ingest retry policy
-			asynq.Timeout(60 * time.Minute),
+			// Aligned with service wikiIngestTaskTimeout: a recovered ingest
+			// must not be killed mid-pass on a large document.
+			asynq.Timeout(4 * time.Hour),
 		}
 		if scope.TaskType == types.TypeWikiFinalize {
 			opts[2] = asynq.Timeout(30 * time.Minute)

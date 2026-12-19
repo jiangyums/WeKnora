@@ -459,12 +459,12 @@ func formatSegmentForExtraction(seg string, index, total int) string {
 // document segment and merges the resulting entities and concepts in segment
 // order. Single-segment documents run inline with zero goroutine overhead.
 //
-// Any LLM or context error aborts immediately (never masking auth/rate-limit
-// failures or cancellation). If a segment returns malformed JSON and a
-// fallbackOne callback is supplied (Pass 0), that specific segment is retried
-// with fallbackOne so healthy sibling segments keep chunk-cited extraction while
-// no segment is silently dropped; if the segment fallback also fails (or no
-// fallback is supplied), an error is returned.
+// Segment isolation: a segment whose LLM call or JSON parse fails is recorded
+// and, when a fallbackOne callback is supplied (Pass 0), retried with it; a
+// sibling segment's success is unaffected. The whole document only fails when
+// NO segment could be extracted. Before this, one provider error (a flaky pool
+// slot, a rate limit) aborted the errgroup and marked the entire document
+// failed, discarding every other segment's work and forcing a full re-run.
 func (s *wikiIngestService) extractCombinedAcrossSegments(
 	ctx context.Context,
 	segments []string,
@@ -478,21 +478,27 @@ func (s *wikiIngestService) extractCombinedAcrossSegments(
 	}
 
 	if len(segments) == 1 {
-		raw, err := runOne(ctx, segments[0])
+		segContent := formatSegmentForExtraction(segments[0], 0, 1)
+		raw, err := runOne(ctx, segContent)
+		if err != nil && fallbackOne != nil {
+			logger.Warnf(ctx, "wiki ingest: extraction call failed, retrying with fallback: %v", err)
+			raw, err = fallbackOne(ctx, segContent)
+		}
 		if err != nil {
 			return nil, nil, err
 		}
 		var result combinedExtraction
 		cleaned := cleanLLMJSON(raw)
-		if err := json.Unmarshal([]byte(cleaned), &result); err != nil {
-			logger.Warnf(ctx, "wiki ingest: failed to parse extraction JSON: %v\nRaw: %s", err, cleaned)
-			return nil, nil, fmt.Errorf("parse extraction JSON: %w", err)
+		if jerr := json.Unmarshal([]byte(cleaned), &result); jerr != nil {
+			logger.Warnf(ctx, "wiki ingest: failed to parse extraction JSON: %v\nRaw: %s", jerr, cleaned)
+			return nil, nil, fmt.Errorf("parse extraction JSON: %w", jerr)
 		}
 		return result.Entities, result.Concepts, nil
 	}
 
 	perSeg := make([]combinedExtraction, len(segments))
-	parseErrs := make([]error, len(segments))
+	resolved := make([]bool, len(segments))
+	failErrs := make([]error, len(segments))
 
 	eg, ectx := errgroup.WithContext(ctx)
 	eg.SetLimit(maxLongDocSegmentConcurrency)
@@ -501,12 +507,18 @@ func (s *wikiIngestService) extractCombinedAcrossSegments(
 		idx := i
 		segContent := formatSegmentForExtraction(seg, i, len(segments))
 		eg.Go(func() error {
-			if err := ectx.Err(); err != nil {
-				return err
+			// Each goroutine records its own outcome instead of returning an
+			// error, so no segment failure cancels its siblings.
+			if cerr := ectx.Err(); cerr != nil {
+				failErrs[idx] = cerr
+				return nil
 			}
 			raw, err := runOne(ectx, segContent)
 			if err != nil {
-				return err
+				logger.Warnf(ectx, "wiki ingest: extraction segment %d/%d call failed: %v",
+					idx+1, len(segments), err)
+				failErrs[idx] = err
+				return nil
 			}
 			cleaned := cleanLLMJSON(raw)
 			var parsed combinedExtraction
@@ -514,13 +526,11 @@ func (s *wikiIngestService) extractCombinedAcrossSegments(
 				logger.Warnf(ectx,
 					"wiki ingest: extraction segment %d/%d JSON parse failed: %v\nRaw: %s",
 					idx+1, len(segments), jerr, cleaned)
-				if fallbackOne == nil {
-					return fmt.Errorf("parse extraction JSON (segment %d/%d): %w", idx+1, len(segments), jerr)
-				}
-				parseErrs[idx] = jerr
+				failErrs[idx] = jerr
 				return nil
 			}
 			perSeg[idx] = parsed
+			resolved[idx] = true
 			return nil
 		})
 	}
@@ -528,34 +538,37 @@ func (s *wikiIngestService) extractCombinedAcrossSegments(
 		return nil, nil, err
 	}
 
-	// Collect segments whose primary parse failed. If EVERY segment failed,
-	// return immediately so mapOneDocument switches cleanly to the legacy path
-	// without double-running fallback calls here.
 	var failedIdxs []int
-	for i, pe := range parseErrs {
-		if pe != nil {
+	for i := range segments {
+		if !resolved[i] {
 			failedIdxs = append(failedIdxs, i)
 		}
 	}
+	// Every segment unusable: do not silently publish an empty extraction.
 	if len(failedIdxs) == len(segments) {
-		return nil, nil, fmt.Errorf(
-			"parse extraction JSON (all %d segments failed): %w",
-			len(segments), parseErrs[failedIdxs[0]],
-		)
+		first := failErrs[failedIdxs[0]]
+		if first == nil {
+			first = fmt.Errorf("no extractable content")
+		}
+		return nil, nil, fmt.Errorf("extraction failed for all %d segments: %w", len(segments), first)
 	}
-	if len(failedIdxs) > 0 {
+	if len(failedIdxs) > 0 && fallbackOne != nil {
+		// Fallback retries are isolated too: a failure here just leaves that
+		// segment out of the merge instead of failing the document.
 		fg, fctx := errgroup.WithContext(ctx)
 		fg.SetLimit(maxLongDocSegmentConcurrency)
 		for _, failedIdx := range failedIdxs {
 			idx := failedIdx
 			segContent := formatSegmentForExtraction(segments[idx], idx, len(segments))
 			fg.Go(func() error {
-				if err := fctx.Err(); err != nil {
-					return err
+				if cerr := fctx.Err(); cerr != nil {
+					return nil
 				}
 				raw, err := fallbackOne(fctx, segContent)
 				if err != nil {
-					return err
+					logger.Warnf(fctx, "wiki ingest: segment %d/%d fallback failed: %v",
+						idx+1, len(segments), err)
+					return nil
 				}
 				cleaned := cleanLLMJSON(raw)
 				var parsed combinedExtraction
@@ -563,17 +576,43 @@ func (s *wikiIngestService) extractCombinedAcrossSegments(
 					logger.Warnf(fctx,
 						"wiki ingest: fallback extraction segment %d/%d JSON parse failed: %v\nRaw: %s",
 						idx+1, len(segments), jerr, cleaned)
-					return fmt.Errorf(
-						"parse fallback extraction JSON (segment %d/%d): %w",
-						idx+1, len(segments), jerr,
-					)
+					return nil
 				}
 				perSeg[idx] = parsed
+				resolved[idx] = true
 				return nil
 			})
 		}
-		if err := fg.Wait(); err != nil {
-			return nil, nil, err
+		// A fallback round that recovers at least one segment is progress; a
+		// round that recovers nothing because every primary segment failed
+		// leaves the document with no extraction at all.
+		_ = fg.Wait()
+		anyResolved := false
+		for i := range segments {
+			if resolved[i] {
+				anyResolved = true
+				break
+			}
+		}
+		if !anyResolved {
+			first := failErrs[failedIdxs[0]]
+			if first == nil {
+				first = fmt.Errorf("no extractable content")
+			}
+			return nil, nil, fmt.Errorf("extraction failed for all %d segments: %w", len(segments), first)
+		}
+	}
+	if len(failedIdxs) > 0 {
+		skipped := 0
+		for i := range segments {
+			if !resolved[i] {
+				skipped++
+			}
+		}
+		if skipped > 0 {
+			logger.Warnf(ctx,
+				"wiki ingest: extracted %d/%d segments; %d skipped after call/parse failures",
+				len(segments)-skipped, len(segments), skipped)
 		}
 	}
 
