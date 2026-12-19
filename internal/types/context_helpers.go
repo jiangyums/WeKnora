@@ -102,6 +102,29 @@ func IsEmbedQuery(ctx context.Context) bool {
 	return v
 }
 
+// ModelSlot identifies the background model-pool slot ("<modelID>#<keyIndex>")
+// that served an LLM call, plus a short non-reversible fingerprint of the
+// upstream key. It is observability metadata only: it grants no access and is
+// never used for routing.
+type ModelSlot struct {
+	SlotID         string `json:"slot_id,omitempty"`
+	KeyFingerprint string `json:"key_fingerprint,omitempty"`
+}
+
+type modelSlotContextKey struct{}
+
+// WithModelSlot marks ctx with the pool slot that is about to serve the call so
+// the usage/attribution log line names the exact model key.
+func WithModelSlot(ctx context.Context, s ModelSlot) context.Context {
+	return context.WithValue(ctx, modelSlotContextKey{}, s)
+}
+
+// ModelSlotFromContext returns the pool slot identity carried by ctx.
+func ModelSlotFromContext(ctx context.Context) (ModelSlot, bool) {
+	s, ok := ctx.Value(modelSlotContextKey{}).(ModelSlot)
+	return s, ok && (s.SlotID != "" || s.KeyFingerprint != "")
+}
+
 // TaskInitiator is the authenticated caller that submitted an asynchronous
 // task. Workers restore it into their context so audit entries describe who
 // initiated the operation, while tasks created by schedulers remain

@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strconv"
@@ -15,6 +17,17 @@ import (
 	"github.com/Tencent/WeKnora/internal/models/chat"
 	"github.com/Tencent/WeKnora/internal/types"
 )
+
+// keyFingerprint is a short, non-reversible digest of an upstream API key so
+// two keys behind the same model name can be told apart in logs without
+// leaking the secret.
+func keyFingerprint(key string) string {
+	if key == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(sum[:])[:8]
+}
 
 // Background model pool.
 //
@@ -66,6 +79,14 @@ type modelPoolSlot struct {
 	slotID string // "<model_id>#<key_index>"
 	model  *types.Model
 	apiKey string
+	// keyFP is keyFingerprint(apiKey): a stable, non-reversible handle that
+	// makes two same-named keys distinguishable in logs.
+	keyFP string
+}
+
+// identity is the observability identity attached to each call's context.
+func (s modelPoolSlot) identity() types.ModelSlot {
+	return types.ModelSlot{SlotID: s.slotID, KeyFingerprint: s.keyFP}
 }
 
 // buildModelPoolSlots expands the active KnowledgeQA models of a workspace into
@@ -82,6 +103,7 @@ func buildModelPoolSlots(models []*types.Model) []modelPoolSlot {
 					slotID: fmt.Sprintf("%s#%d", m.ID, i),
 					model:  m,
 					apiKey: key,
+					keyFP:  keyFingerprint(key),
 				})
 			}
 			continue
@@ -90,6 +112,7 @@ func buildModelPoolSlots(models []*types.Model) []modelPoolSlot {
 			slotID: fmt.Sprintf("%s#0", m.ID),
 			model:  m,
 			apiKey: m.Parameters.APIKey,
+			keyFP:  keyFingerprint(m.Parameters.APIKey),
 		})
 	}
 	return slots
@@ -545,8 +568,8 @@ func (p *modelPoolChat) prepare(ctx context.Context) (modelPoolSlot, chat.Chat, 
 		stopHeartbeat()
 		releaseActive()
 	}
-	logger.Infof(ctx, "[ModelPool] tenant=%d slot=%s model=%s name=%s",
-		p.tenantID, slot.slotID, slot.model.ID, slot.model.Name)
+	logger.Infof(ctx, "[ModelPool] tenant=%d slot=%s model=%s name=%s key_fp=%s",
+		p.tenantID, slot.slotID, slot.model.ID, slot.model.Name, slot.keyFP)
 	c, err := p.buildSlotChat(ctx, slot)
 	if err != nil {
 		release()
@@ -575,13 +598,13 @@ func (p *modelPoolChat) observe(ctx context.Context, slot modelPoolSlot, pooled 
 	switch {
 	case status == 429:
 		until := parkModelPoolRateLimitedSlot(ctx, p.svc.rdb, p.tenantID, slot.slotID)
-		logger.Warnf(ctx, "[ModelPool] slot=%s model=%s rate-limited (429); parked until %s (%s) err=%v",
-			slot.slotID, slot.model.Name, until.Format("2006-01-02 15:04"),
+		logger.Warnf(ctx, "[ModelPool] slot=%s model=%s key_fp=%s rate-limited (429); parked until %s (%s) err=%v",
+			slot.slotID, slot.model.Name, slot.keyFP, until.Format("2006-01-02 15:04"),
 			time.Until(until).Round(time.Minute), err)
 	case (status >= 400 && status < 600) || errors.Is(err, modelgov.ErrCircuit):
 		backoff, strikes := tripModelPoolSlot(ctx, p.svc.rdb, p.tenantID, slot.slotID)
-		logger.Warnf(ctx, "[ModelPool] slot=%s model=%s failed status=%d backoff=%s strikes=%d err=%v",
-			slot.slotID, slot.model.Name, status, backoff.Round(time.Second), strikes, err)
+		logger.Warnf(ctx, "[ModelPool] slot=%s model=%s key_fp=%s failed status=%d backoff=%s strikes=%d err=%v",
+			slot.slotID, slot.model.Name, slot.keyFP, status, backoff.Round(time.Second), strikes, err)
 	}
 }
 
@@ -618,7 +641,7 @@ func (p *modelPoolChat) Chat(
 			release()
 			return resp, callErr
 		}
-		resp, callErr := client.Chat(ctx, messages, opts)
+		resp, callErr := client.Chat(types.WithModelSlot(ctx, slot.identity()), messages, opts)
 		release()
 		p.observeDetached(ctx, slot, true, callErr)
 		if callErr == nil {
@@ -643,7 +666,7 @@ func (p *modelPoolChat) ChatStream(
 		if err != nil {
 			return nil, err
 		}
-		ch, err := client.ChatStream(ctx, messages, opts)
+		ch, err := client.ChatStream(types.WithModelSlot(ctx, slot.identity()), messages, opts)
 		if err == nil && ch == nil {
 			release()
 			p.observeDetached(ctx, slot, pooled, nil)
