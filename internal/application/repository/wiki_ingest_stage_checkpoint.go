@@ -9,18 +9,19 @@ import (
 	"github.com/Tencent/WeKnora/internal/types"
 )
 
-// LoadWikiStageCheckpoints 读取某个 pending op 的全部 Map 阶段缓存行。
+// LoadWikiStageCheckpoints 读取某个文档的全部 Map 阶段缓存行。
 //
-// 这里刻意不做领取代次校验：缓存是内容寻址的，同一文档的旧缓存行即使来自更早的
-// 领取/重试，只要输入哈希命中就依然有效，正是我们要跨重启复用的东西。真正的失主
-// 隔离由 Save 端的代次锁和 ingest 主流程的权威写入负责。
+// 键按「文档」（tenant + kb + knowledge_id），刻意不做领取代次校验：缓存是内容寻址的，
+// 同一文档的旧缓存行即使来自更早的领取/重试/dead-letter 恢复，只要输入哈希命中就依然
+// 有效，正是我们要跨重启复用的东西。失主隔离由 Save 端的代次锁与 ingest 主流程负责。
 func (r *taskPendingOpsRepository) LoadWikiStageCheckpoints(
 	ctx context.Context,
 	claim types.WikiProgressClaim,
 ) ([]types.WikiIngestStageCheckpoint, error) {
 	var rows []types.WikiIngestStageCheckpoint
 	err := r.db.WithContext(ctx).
-		Where("pending_op_id = ?", claim.PendingOpID).
+		Where("tenant_id = ? AND knowledge_base_id = ? AND knowledge_id = ?",
+			claim.TenantID, claim.KnowledgeBaseID, claim.KnowledgeID).
 		Find(&rows).Error
 	if err != nil {
 		return nil, err
@@ -29,7 +30,7 @@ func (r *taskPendingOpsRepository) LoadWikiStageCheckpoints(
 }
 
 // SaveWikiStageCheckpoints 在确认领取仍有效后幂等写入缓存行。同键已存在则不覆盖：
-// 同一输入哈希必然对应同一原始输出，重复写入没有意义且会放大写。失主返回
+// 同一输入哈希必然对应同一原始输出，重复写没有意义且会放大写。失主返回
 // ErrWikiProgressClaimLost；缓存写入失败不影响 ingest 正确性，调用方应忽略。
 func (r *taskPendingOpsRepository) SaveWikiStageCheckpoints(
 	ctx context.Context,
@@ -46,10 +47,14 @@ func (r *taskPendingOpsRepository) SaveWikiStageCheckpoints(
 			return err
 		}
 		for i := range rows {
-			rows[i].PendingOpID = claim.PendingOpID
+			// 身份字段以 claim 为准，避免写错归属。
+			rows[i].TenantID = claim.TenantID
+			rows[i].KnowledgeBaseID = claim.KnowledgeBaseID
+			rows[i].KnowledgeID = claim.KnowledgeID
 			if err := tx.Clauses(clause.OnConflict{
 				Columns: []clause.Column{
-					{Name: "pending_op_id"}, {Name: "stage"}, {Name: "input_hash"},
+					{Name: "tenant_id"}, {Name: "knowledge_base_id"}, {Name: "knowledge_id"},
+					{Name: "stage"}, {Name: "input_hash"},
 				},
 				DoNothing: true,
 			}).Create(&rows[i]).Error; err != nil {

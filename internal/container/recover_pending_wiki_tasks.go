@@ -22,6 +22,10 @@ type pendingWikiScope struct {
 	ScopeID  string `gorm:"column:scope_id"`
 }
 
+// wikiStageCheckpointRetention bounds how long an uncompleted document's Map
+// checkpoints survive; only a successful finalize removes them sooner.
+const wikiStageCheckpointRetention = 7 * 24 * time.Hour
+
 // recoverPendingWikiTasks recreates one trigger per pending wiki queue lane.
 //
 // task_pending_ops is deliberately durable, but the trigger that wakes its
@@ -64,6 +68,18 @@ func recoverPendingWikiTasks(db *gorm.DB, task interfaces.TaskEnqueuer) {
 		logger.Infof(ctx,
 			"[WikiRecovery] removed %d pending row(s) for deleted knowledge bases or tenants",
 			cleanup.RowsAffected)
+	}
+
+	// Bound the per-document Map checkpoints: a document that never completes
+	// (keeps failing / being dead-lettered and never retried) would otherwise
+	// leave its content-addressed cache rows forever. A successful finalize
+	// deletes them sooner; this age prune bounds the rest.
+	if pruned := db.WithContext(ctx).
+		Where("updated_at < ?", time.Now().UTC().Add(-wikiStageCheckpointRetention)).
+		Delete(&types.WikiIngestStageCheckpoint{}); pruned.Error != nil {
+		logger.Warnf(ctx, "[WikiRecovery] failed to prune stale stage checkpoints: %v", pruned.Error)
+	} else if pruned.RowsAffected > 0 {
+		logger.Infof(ctx, "[WikiRecovery] pruned %d stale stage checkpoint row(s)", pruned.RowsAffected)
 	}
 
 	var scopes []pendingWikiScope

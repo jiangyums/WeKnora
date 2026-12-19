@@ -922,6 +922,12 @@ func (r *taskPendingOpsRepository) settleWikiClaim(
 			if _, err := finalizeSubtask(scoped, claim.KnowledgeID); err != nil {
 				return err
 			}
+			// 文档已成功落库，Map 阶段的续跑缓存不再需要，随结算一并清理。
+			if err := tx.Where("tenant_id = ? AND knowledge_base_id = ? AND knowledge_id = ?",
+				claim.TenantID, claim.KnowledgeBaseID, claim.KnowledgeID).
+				Delete(&types.WikiIngestStageCheckpoint{}).Error; err != nil {
+				return err
+			}
 		}
 		result := tx.Where("id = ? AND claim_epoch = ?", claim.PendingOpID, claim.Epoch).Delete(&types.TaskPendingOp{})
 		if result.Error != nil {

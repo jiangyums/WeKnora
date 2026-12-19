@@ -146,7 +146,8 @@ func (c *wikiStageCheckpoint) Save(stage, inputHash string, raw []byte) {
 	key := wikiStageCheckpointKey(stage, inputHash)
 	c.mem[key] = original
 	c.dirty[key] = types.WikiIngestStageCheckpoint{
-		PendingOpID: c.claim.PendingOpID, Stage: stage, InputHash: inputHash,
+		TenantID: c.claim.TenantID, KnowledgeBaseID: c.claim.KnowledgeBaseID,
+		KnowledgeID: c.claim.KnowledgeID, Stage: stage, InputHash: inputHash,
 		Payload: json.RawMessage(encoded),
 	}
 	flush := len(c.dirty) >= wikiStageCheckpointFlushBatch
