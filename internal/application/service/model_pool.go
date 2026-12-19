@@ -218,7 +218,13 @@ redis.call('HDEL', KEYS[2], ARGV[1])
 return 1
 `)
 
-var errNoModelPoolSlots = errors.New("model pool has no slots")
+var (
+	errNoModelPoolSlots = errors.New("model pool has no slots")
+	// errModelPoolExhausted means every slot is cooling down / parked beyond
+	// the bounded wait. Callers must NOT bypass the pool's backoff (that would
+	// call a parked key again); the task-level retry reschedules instead.
+	errModelPoolExhausted = errors.New("model pool exhausted (all slots cooling down)")
+)
 
 // luaInt64 normalizes the numeric types Redis returns from Lua scripts.
 func luaInt64(v interface{}) (int64, bool) {
@@ -293,13 +299,13 @@ func acquireModelPoolSlot(
 				wait = time.Millisecond
 			}
 			// No slot will be ready soon (e.g. every slot is parked until the
-			// next daily quota reset): fail fast so the caller falls back to
-			// its own requested model instead of blocking for hours.
+			// next daily quota reset): surface a distinct error so the caller
+			// reschedules rather than bypassing the pool's backoff.
 			if wait > modelPoolMaxWait {
 				logger.Warnf(ctx,
-					"[ModelPool] no ready slot (earliest in %s, > %s); falling back",
+					"[ModelPool] no ready slot (earliest in %s, > %s); requesting retry later",
 					wait.Round(time.Second), modelPoolMaxWait)
-				return modelPoolSlot{}, func() {}, errNoModelPoolSlots
+				return modelPoolSlot{}, func() {}, errModelPoolExhausted
 			}
 			// Cap each sleep so context cancellation is observed promptly even
 			// when every slot is in a multi-minute backoff.
@@ -522,6 +528,13 @@ func (p *modelPoolChat) prepare(ctx context.Context) (modelPoolSlot, chat.Chat, 
 	if err != nil {
 		if ctx.Err() != nil {
 			return modelPoolSlot{}, nil, false, func() {}, ctx.Err()
+		}
+		// Every slot is cooling down/parked: do not bypass the pool's backoff
+		// by calling a possibly-parked model directly. Surface it so the task
+		// retries later (asynq backoff) when a slot frees.
+		if errors.Is(err, errModelPoolExhausted) {
+			logger.Warnf(ctx, "[ModelPool] exhausted (all slots unavailable) for model %s: %v", p.requested.ID, err)
+			return modelPoolSlot{}, nil, false, func() {}, err
 		}
 		logger.Warnf(ctx, "[ModelPool] acquire failed, falling back to model %s: %v", p.requested.ID, err)
 		c, ferr := p.buildFallbackChat(ctx)
