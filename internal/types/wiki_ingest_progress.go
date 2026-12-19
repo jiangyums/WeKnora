@@ -86,6 +86,13 @@ const (
 	WikiStagePass0Fallback = "pass0fb"
 	// WikiStageCitation 是分块引用（WikiChunkCitationPrompt）逐批的输出缓存。
 	WikiStageCitation = "citation"
+	// WikiStageSummarySegment 是长文档逐段摘要（WikiSummarySegmentPrompt）的输出缓存，
+	// 含失败后拆分出的子段摘要。
+	WikiStageSummarySegment = "summary_seg"
+	// WikiStageSummarySingle 是单段文档整篇摘要（WikiSummaryPrompt）的输出缓存。
+	WikiStageSummarySingle = "summary_one"
+	// WikiStageSummaryMerge 是各段摘要合成整篇（WikiSummaryMergePrompt）的输出缓存。
+	WikiStageSummaryMerge = "summary_merge"
 )
 
 // WikiIngestStageCheckpoint 是 Map 内部单个阶段调用的内容寻址缓存行：以输入哈希

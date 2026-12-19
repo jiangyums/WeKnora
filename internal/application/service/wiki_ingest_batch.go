@@ -1829,7 +1829,7 @@ func (s *wikiIngestService) mapOneDocument(
 	go func() {
 		defer wg.Done()
 		summaryContent, summaryMergeRounds, summaryErr = s.generateDocumentSummary(
-			ctx, chatModel, segments, lang, slugListing, batchCtx,
+			ctx, chatModel, segments, lang, slugListing, batchCtx, cp,
 		)
 		if summaryErr != nil {
 			s.tracker().FailSpan(ctx, summarySpan, "SUMMARY_FAILED", summaryErr.Error(), summaryErr)

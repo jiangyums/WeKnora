@@ -798,7 +798,7 @@ func TestWikiLongDocSummaryHierarchicalReduceAndConvergence(t *testing.T) {
 			},
 		}
 
-		out, rounds, err := svc.generateDocumentSummary(ctx, model, segments, "Chinese", "", batchCtx)
+		out, rounds, err := svc.generateDocumentSummary(ctx, model, segments, "Chinese", "", batchCtx, nil)
 		require.NoError(t, err)
 		assert.True(t, strings.HasPrefix(out, "SUMMARY:"))
 		assert.Equal(t, 2, rounds, "expected 1 intermediate condense round + 1 final merge")
@@ -834,7 +834,7 @@ func TestWikiLongDocSummaryHierarchicalReduceAndConvergence(t *testing.T) {
 			},
 		}
 
-		out, rounds, err := svc.generateDocumentSummary(ctx, model, segments, "Chinese", "", batchCtx)
+		out, rounds, err := svc.generateDocumentSummary(ctx, model, segments, "Chinese", "", batchCtx, nil)
 		require.NoError(t, err)
 		assert.Contains(t, out, "JUNE_TAIL_A")
 		assert.Contains(t, out, "JUNE_TAIL_B")
@@ -859,7 +859,7 @@ func TestWikiLongDocSummaryHierarchicalReduceAndConvergence(t *testing.T) {
 			},
 		}
 
-		out, rounds, err := svc.generateDocumentSummary(ctx, model, segments, "Chinese", "", batchCtx)
+		out, rounds, err := svc.generateDocumentSummary(ctx, model, segments, "Chinese", "", batchCtx, nil)
 		require.NoError(t, err)
 		assert.True(t, strings.HasPrefix(out, "SUMMARY:"))
 		assert.LessOrEqual(t, rounds, maxSummaryReduceRounds+1)
