@@ -1584,6 +1584,13 @@ type WikiBatchContext struct {
 	ContentInstructions    string
 	ExtractionInstructions string
 
+	// Parallelism tunables resolved once per batch from the KB's WikiConfig,
+	// so operators can raise long-document throughput without a redeploy.
+	// Zero values mean "use the code default".
+	SegmentParallel    int
+	CitationParallel   int
+	CitationBatchRunes int
+
 	// PlannedFolderID holds the per-slug wiki_folders.id assigned by the batch
 	// taxonomy planning pass (planBatchTaxonomy + folder resolution), keyed by
 	// page slug. Reduce applies it only to pages that aren't already filed

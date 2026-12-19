@@ -88,8 +88,13 @@ func (s *wikiIngestService) extractCandidateSlugs(
 	}
 	granularityGuidance := agent.WikiGranularityGuidance(string(granularity))
 
+	segmentParallel := maxLongDocSegmentConcurrency
+	if batchCtx != nil {
+		segmentParallel = batchCtx.SegmentParallelOrDefault(maxLongDocSegmentConcurrency)
+	}
+
 	entities, concepts, err := s.extractCombinedAcrossSegments(
-		ctx, segments, oldPageSlugs, false,
+		ctx, segments, oldPageSlugs, false, segmentParallel,
 		func(callCtx context.Context, segContent string) (string, error) {
 			raw, callErr := s.generateWithTemplate(callCtx, chatModel, agent.WikiCandidateSlugPrompt, map[string]string{
 				"Content":             segContent,
@@ -153,13 +158,17 @@ type chunkBatch struct {
 }
 
 // splitChunksIntoCitationBatches partitions chunks into batches whose total
-// rune count stays under maxRunesPerCitationBatch. Chunk order (by ChunkIndex)
-// is preserved, and a chunk that by itself exceeds the budget occupies its
-// own batch so we never silently drop content. Each chunk is assigned a short
-// handle ("c000", "c001", ...) that the prompt uses in place of the raw UUID.
-// The invocation-local table translates model output back to stable chunk IDs
+// rune count stays under runeBudget (0 falls back to
+// maxRunesPerCitationBatch). Chunk order (by ChunkIndex) is preserved, and a
+// chunk that by itself exceeds the budget occupies its own batch so we never
+// silently drop content. Each chunk is assigned a short handle ("c000",
+// "c001", ...) that the prompt uses in place of the raw UUID. The
+// invocation-local table translates model output back to stable chunk IDs
 // before any result reaches application state.
-func splitChunksIntoCitationBatches(chunks []*types.Chunk) []chunkBatch {
+func splitChunksIntoCitationBatches(chunks []*types.Chunk, runeBudget int) []chunkBatch {
+	if runeBudget <= 0 {
+		runeBudget = maxRunesPerCitationBatch
+	}
 	// Only cite text chunks — image/ocr chunks are already merged into the
 	// text content via reconstructEnrichedContent and the LLM doesn't see
 	// them as standalone units.
@@ -205,7 +214,7 @@ func splitChunksIntoCitationBatches(chunks []*types.Chunk) []chunkBatch {
 		// isn't empty, flush first so the oversized chunk is not merged with
 		// already-queued ones. Oversized chunks still go through — they just
 		// get their own batch.
-		if len(current.chunks) > 0 && current.totalRuneLen+runeLen > maxRunesPerCitationBatch {
+		if len(current.chunks) > 0 && current.totalRuneLen+runeLen > runeBudget {
 			flush()
 		}
 
@@ -216,6 +225,68 @@ func splitChunksIntoCitationBatches(chunks []*types.Chunk) []chunkBatch {
 	flush()
 
 	return batches
+}
+
+// citationCandidate is one Pass 0 item eligible for chunk citation.
+type citationCandidate struct {
+	slug        string
+	kind        string
+	name        string
+	aliases     []string
+	description string
+}
+
+func citationCandidatesFromItems(entities, concepts []extractedItem) []citationCandidate {
+	out := make([]citationCandidate, 0, len(entities)+len(concepts))
+	add := func(items []extractedItem, kind string) {
+		for _, it := range items {
+			if it.Slug == "" || it.Name == "" {
+				continue
+			}
+			out = append(out, citationCandidate{
+				slug: it.Slug, kind: kind, name: it.Name,
+				aliases: it.Aliases, description: it.Description,
+			})
+		}
+	}
+	add(entities, "entity")
+	add(concepts, "concept")
+	return out
+}
+
+// renderCitationCandidatesXML renders a candidate subset in the same shape as
+// renderCandidateSlugsXML.
+func renderCitationCandidatesXML(cands []citationCandidate) string {
+	var sb strings.Builder
+	for _, c := range cands {
+		aliases := ""
+		if len(c.aliases) > 0 {
+			aliases = fmt.Sprintf(" aliases=%q", strings.Join(c.aliases, ", "))
+		}
+		fmt.Fprintf(&sb, "- slug: %s, type: %s, name: %q%s, description: %s\n",
+			c.slug, c.kind, c.name, aliases, c.description)
+	}
+	return sb.String()
+}
+
+// candidateMentionedInBatch reports whether a candidate's name or an alias
+// occurs literally in the batch's (already lowercased) text. Batching each
+// citation call to only the candidates a batch can actually support keeps the
+// returned citation JSON inside provider output budgets (pool models with
+// small max_tokens used to truncate it, which silently dropped the whole
+// batch) and lets batches that cannot support any candidate skip the call
+// entirely instead of paying for an empty result.
+func candidateMentionedInBatch(c citationCandidate, lowerChunks string) bool {
+	if name := strings.ToLower(strings.TrimSpace(c.name)); name != "" && strings.Contains(lowerChunks, name) {
+		return true
+	}
+	for _, a := range c.aliases {
+		a = strings.ToLower(strings.TrimSpace(a))
+		if a != "" && strings.Contains(lowerChunks, a) {
+			return true
+		}
+	}
+	return false
 }
 
 // renderCandidateSlugsXML renders candidate slugs as a compact list suitable
@@ -262,20 +333,50 @@ func renderChunksXML(batch chunkBatch) string {
 // batches are merged into a single slug → union(chunk_id) map, and any
 // "new_slugs" that Pass 0 missed are collected separately.
 //
-// Returns (citations, newSlugs, batchCount). citations is keyed by slug and
+// Each chunk batch is paired with ONLY the candidates whose name/alias occurs
+// in that batch, and batches that cannot support any candidate are skipped:
+// the previously full-candidate list produced long citation JSON that pool
+// models with small output budgets truncated (dropping the whole batch), and
+// empty batches wasted a call. New-slug discovery therefore only covers
+// batches that support at least one Pass 0 candidate.
+//
+// Returns (citations, newSlugs, callCount). citations is keyed by slug and
 // contains real chunk UUIDs (already translated from batch handles). newSlugs
 // likewise carry real chunk UUIDs in SourceChunks.
 func (s *wikiIngestService) classifyChunkCitations(
 	ctx context.Context,
 	chatModel chat.Chat,
-	candidatesXML string,
+	entities, concepts []extractedItem,
 	chunks []*types.Chunk,
 	lang string,
 	batchCtx *WikiBatchContext,
 ) (map[string][]string, []newSlugFromCitation, int) {
-	batches := splitChunksIntoCitationBatches(chunks)
-	if len(batches) == 0 || strings.TrimSpace(candidatesXML) == "" {
+	cands := citationCandidatesFromItems(entities, concepts)
+	if len(cands) == 0 {
 		return map[string][]string{}, nil, 0
+	}
+
+	parallel := maxCitationBatchConcurrency
+	batchRunes := maxRunesPerCitationBatch
+	if batchCtx != nil {
+		parallel = batchCtx.CitationParallelOrDefault(maxCitationBatchConcurrency)
+		batchRunes = batchCtx.CitationBatchRunesOrDefault(maxRunesPerCitationBatch)
+	}
+	batches := splitChunksIntoCitationBatches(chunks, batchRunes)
+	if len(batches) == 0 {
+		return map[string][]string{}, nil, 0
+	}
+
+	// Precompute each batch's lowercased text once; the per-batch candidate
+	// subset is derived from it below.
+	lowerBatchText := make([]string, len(batches))
+	for i, b := range batches {
+		var sb strings.Builder
+		for _, c := range b.chunks {
+			sb.WriteString(c.Content)
+			sb.WriteByte('\n')
+		}
+		lowerBatchText[i] = strings.ToLower(sb.String())
 	}
 
 	// Merge state. Using sets keyed by (slug, chunkID) to dedup across
@@ -285,11 +386,26 @@ func (s *wikiIngestService) classifyChunkCitations(
 	var newSlugsAll []newSlugFromCitation
 
 	eg, ectx := errgroup.WithContext(ctx)
-	eg.SetLimit(maxCitationBatchConcurrency)
+	eg.SetLimit(parallel)
 
+	called := 0
 	for bi := range batches {
 		batch := batches[bi]
 		batchIdx := bi
+		lowerText := lowerBatchText[bi]
+
+		subset := make([]citationCandidate, 0, len(cands))
+		for _, c := range cands {
+			if candidateMentionedInBatch(c, lowerText) {
+				subset = append(subset, c)
+			}
+		}
+		if len(subset) == 0 {
+			continue
+		}
+		candidatesXML := renderCitationCandidatesXML(subset)
+		called++
+
 		eg.Go(func() error {
 			chunksXML := renderChunksXML(batch)
 			raw, err := s.generateWithTemplate(ectx, chatModel, agent.WikiChunkCitationPrompt, map[string]string{
@@ -368,7 +484,7 @@ func (s *wikiIngestService) classifyChunkCitations(
 		out[slug] = ids
 	}
 
-	return out, newSlugsAll, len(batches)
+	return out, newSlugsAll, called
 }
 
 // resolveCitedChunks loads the content of every chunk referenced by the

@@ -258,6 +258,11 @@ func (s *wikiIngestService) newWikiBatchContext(
 		ExtractionGranularity:  granularity,
 		ContentInstructions:    contentInstructions,
 		ExtractionInstructions: extractionInstructions,
+		// Parallelism tunables (0 = code default) let operators tune a KB's
+		// long-document throughput without a redeploy.
+		SegmentParallel:    wikiConfig.SegmentParallelOrDefault(0),
+		CitationParallel:   wikiConfig.CitationParallelOrDefault(0),
+		CitationBatchRunes: wikiConfig.CitationBatchRunesOrDefault(0),
 	}
 }
 
@@ -1839,9 +1844,8 @@ func (s *wikiIngestService) mapOneDocument(
 			citations = map[string][]string{}
 			return
 		}
-		candidatesXML := renderCandidateSlugsXML(extractedEntities, extractedConcepts)
 		citations, newSlugs, batchCount = s.classifyChunkCitations(
-			ctx, chatModel, candidatesXML, wikiCitationChunks(chunks), lang, batchCtx,
+			ctx, chatModel, extractedEntities, extractedConcepts, wikiCitationChunks(chunks), lang, batchCtx,
 		)
 		s.tracker().EndSpan(ctx, classifySpan, types.JSONMap{
 			"cited_slugs":      len(citations),
@@ -2117,12 +2121,14 @@ func (s *wikiIngestService) extractEntitiesAndConceptsNoUpsert(
 ) ([]extractedItem, []extractedItem, map[string]extractedItem, error) {
 	prevSlugsText := formatPreviousSlugs(oldPageSlugs)
 	extractionInstructions := ""
+	segmentParallel := maxLongDocSegmentConcurrency
 	if batchCtx != nil {
 		extractionInstructions = batchCtx.ExtractionInstructions
+		segmentParallel = batchCtx.SegmentParallelOrDefault(maxLongDocSegmentConcurrency)
 	}
 
 	entities, concepts, err := s.extractCombinedAcrossSegments(
-		ctx, segments, oldPageSlugs, true,
+		ctx, segments, oldPageSlugs, true, segmentParallel,
 		func(callCtx context.Context, segContent string) (string, error) {
 			raw, callErr := s.generateWithTemplate(
 				callCtx, chatModel, agent.WikiKnowledgeExtractPrompt,

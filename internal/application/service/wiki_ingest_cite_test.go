@@ -140,7 +140,7 @@ func TestSplitChunksIntoCitationBatches_RespectsBudgetAndOrder(t *testing.T) {
 		mk(3, 20000, "id-big"),
 		mk(4, 1000, "id-small"),
 	}
-	batches := splitChunksIntoCitationBatches(chunks)
+	batches := splitChunksIntoCitationBatches(chunks, maxRunesPerCitationBatch)
 	if len(batches) < 3 {
 		t.Fatalf("expected at least 3 batches, got %d", len(batches))
 	}

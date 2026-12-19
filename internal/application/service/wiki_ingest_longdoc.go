@@ -472,9 +472,13 @@ func (s *wikiIngestService) extractCombinedAcrossSegments(
 	segments []string,
 	oldPageSlugs map[string]bool,
 	combineDetails bool,
+	parallel int,
 	runOne func(ctx context.Context, segContent string) (string, error),
 	fallbackOne func(ctx context.Context, segContent string) (string, error),
 ) ([]extractedItem, []extractedItem, error) {
+	if parallel <= 0 {
+		parallel = maxLongDocSegmentConcurrency
+	}
 	if len(segments) == 0 {
 		return nil, nil, nil
 	}
@@ -503,7 +507,7 @@ func (s *wikiIngestService) extractCombinedAcrossSegments(
 	failErrs := make([]error, len(segments))
 
 	eg, ectx := errgroup.WithContext(ctx)
-	eg.SetLimit(maxLongDocSegmentConcurrency)
+	eg.SetLimit(parallel)
 
 	for i, seg := range segments {
 		idx := i
@@ -558,7 +562,7 @@ func (s *wikiIngestService) extractCombinedAcrossSegments(
 		// Fallback retries are isolated too: a failure here just leaves that
 		// segment out of the merge instead of failing the document.
 		fg, fctx := errgroup.WithContext(ctx)
-		fg.SetLimit(maxLongDocSegmentConcurrency)
+		fg.SetLimit(parallel)
 		for _, failedIdx := range failedIdxs {
 			idx := failedIdx
 			segContent := formatSegmentForExtraction(segments[idx], idx, len(segments))
