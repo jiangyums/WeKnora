@@ -63,6 +63,7 @@ func wikiProgressTestDB(t *testing.T, dialect string) *gorm.DB {
 	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
 	require.NoError(t, db.AutoMigrate(
 		&types.TaskPendingOp{}, &types.WikiIngestPlan{}, &types.WikiIngestPageProgress{},
+		&types.WikiIngestStageCheckpoint{},
 		&types.WikiIngestResult{}, &types.TaskDeadLetter{},
 		&types.WikiPage{}, &types.WikiPageRevision{},
 	))
