@@ -233,6 +233,20 @@ func (b *wikiProgressBatch) restored(op WikiPendingOp) bool {
 	return state != nil && state.Plan != nil
 }
 
+// seedStageCheckpoints 在 Map 启动前为每个仍归本轮的可恢复文档建好内容寻址缓存
+// 句柄。之后并发 Map worker 只读该映射，无需加锁；重启后未完成的段落/批次会命中
+// 缓存被跳过，从而只补缺失的部分而不重跑整段。没有持久仓库时留空，缓存自然禁用。
+func (b *wikiProgressBatch) seedStageCheckpoints(ctx context.Context, batchCtx *WikiBatchContext) {
+	if b == nil || b.repo == nil || batchCtx == nil {
+		return
+	}
+	cps := make(map[int64]*wikiStageCheckpoint, len(b.claims))
+	for id, claim := range b.claims {
+		cps[id] = newWikiStageCheckpoint(ctx, b.repo, claim)
+	}
+	batchCtx.stageCheckpoints = cps
+}
+
 func decodeWikiDurablePlan(state *types.WikiIngestPlanState) (*wikiDurablePlan, error) {
 	if state == nil || state.Plan == nil {
 		return nil, types.ErrWikiProgressPlanMissing

@@ -40,4 +40,10 @@ type WikiIngestProgressRepository interface {
 	// SettleWikiIngestClaim 原子消费任务并按需释放一个文档子任务计数。discard 仅供明确终止清理。
 	// 返回 false 表示任务已删除或失主；正常消费要求所有页面及收尾已完成。
 	SettleWikiIngestClaim(ctx context.Context, claim types.WikiProgressClaim, finalize, discard bool) (bool, error)
+	// LoadWikiStageCheckpoints 读取本轮领取对应文档的 Map 阶段内容寻址缓存。
+	// 缓存按 pending_op_id 存储，跨重试/重启复用；读取失败不应阻断 ingest，调用方可忽略。
+	LoadWikiStageCheckpoints(ctx context.Context, claim types.WikiProgressClaim) ([]types.WikiIngestStageCheckpoint, error)
+	// SaveWikiStageCheckpoints 幂等写入缓存行（同键不覆盖）；失主返回 ErrWikiProgressClaimLost。
+	// 它只保存可重算的原始输出，不参与权威计划语义。
+	SaveWikiStageCheckpoints(ctx context.Context, claim types.WikiProgressClaim, rows []types.WikiIngestStageCheckpoint) error
 }

@@ -615,6 +615,7 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
 	batchCtx := s.newWikiBatchContext(payload.KnowledgeBaseID, wikiConfig)
 	if progress != nil {
 		progress.seedIdentities(batchCtx)
+		progress.seedStageCheckpoints(ctx, batchCtx)
 	}
 
 	// 1. MAP PHASE (Parallel extraction and generation of updates)
@@ -1627,6 +1628,11 @@ func (s *wikiIngestService) mapOneDocument(
 	docStartedAt := time.Now()
 	knowledgeID := op.KnowledgeID
 	lang := types.ResolveLanguageName(ctx, op.Language)
+	// Per-document Map-stage cache (Pass 0 segments, citation batches). Nil when
+	// there is no durable claim, so Lite/legacy/test paths keep running uncached.
+	// It only lets a restart skip already-completed LLM calls; identity
+	// reservation, taxonomy planning and the plan write still run every time.
+	cp := batchCtx.StageCheckpoint(op.dbID)
 
 	// Open a postprocess.wiki subspan under the parent attempt's
 	// postprocess stage so the actual per-doc work (LLM extraction +
@@ -1733,7 +1739,7 @@ func (s *wikiIngestService) mapOneDocument(
 		"old_pages":        len(oldPageSlugs),
 	})
 	extractedEntities, extractedConcepts, slugItems, err = s.extractCandidateSlugs(
-		ctx, chatModel, payload.KnowledgeBaseID, segments, lang, oldPageSlugs, batchCtx,
+		ctx, chatModel, payload.KnowledgeBaseID, segments, lang, oldPageSlugs, batchCtx, cp,
 	)
 	if err != nil {
 		if errors.Is(err, errWikiModelStopped) || ctx.Err() != nil {
@@ -1753,6 +1759,9 @@ func (s *wikiIngestService) mapOneDocument(
 			return nil, nil, err
 		}
 	}
+	// Persist the Pass 0 segment results now: a restart during the (much longer)
+	// citation pass must reuse them instead of re-extracting all segments.
+	cp.Flush()
 	s.tracker().EndSpan(ctx, extractSpan, types.JSONMap{
 		"entities":         len(extractedEntities),
 		"concepts":         len(extractedConcepts),
@@ -1845,7 +1854,7 @@ func (s *wikiIngestService) mapOneDocument(
 			return
 		}
 		citations, newSlugs, batchCount = s.classifyChunkCitations(
-			ctx, chatModel, extractedEntities, extractedConcepts, wikiCitationChunks(chunks), lang, batchCtx,
+			ctx, chatModel, extractedEntities, extractedConcepts, wikiCitationChunks(chunks), lang, batchCtx, cp,
 		)
 		s.tracker().EndSpan(ctx, classifySpan, types.JSONMap{
 			"cited_slugs":      len(citations),
@@ -1856,6 +1865,15 @@ func (s *wikiIngestService) mapOneDocument(
 		})
 	}()
 	wg.Wait()
+
+	// Persist citation-batch results once the (parallel) pass has drained, and
+	// report how much of this document's Map work was served from the cache.
+	cp.Flush()
+	if reused, saved := cp.Stats(); reused > 0 || saved > 0 {
+		logger.Infof(ctx,
+			"wiki ingest: doc %s stage checkpoints reused=%d saved=%d (cached LLM calls skipped)",
+			knowledgeID, reused, saved)
+	}
 
 	// Merge citations back into the item structs (non-failing; items without
 	// citations simply keep their Description+Details fallback).

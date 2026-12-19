@@ -78,6 +78,7 @@ func (s *wikiIngestService) extractCandidateSlugs(
 	lang string,
 	oldPageSlugs map[string]bool,
 	batchCtx *WikiBatchContext,
+	cp *wikiStageCheckpoint,
 ) ([]extractedItem, []extractedItem, map[string]extractedItem, error) {
 	prevSlugsText := formatPreviousSlugs(oldPageSlugs)
 	granularity := types.WikiExtractionStandard
@@ -93,10 +94,30 @@ func (s *wikiIngestService) extractCandidateSlugs(
 		segmentParallel = batchCtx.SegmentParallelOrDefault(maxLongDocSegmentConcurrency)
 	}
 
+	// cachedGenerate runs (or reuses) one segment extraction, keyed by the exact
+	// prompt identity + inputs so a restart only re-runs segments that never
+	// completed. The cached value is the raw LLM output; the shared
+	// extractCombinedAcrossSegments parser below runs identically either way, so
+	// reuse is transparent.
+	cachedGenerate := func(
+		callCtx context.Context, stage, prompt string, params map[string]string, failure string,
+	) (string, error) {
+		hash := wikiStageInputHash(prompt, params)
+		if raw, ok := cp.Get(stage, hash); ok {
+			return string(raw), nil
+		}
+		raw, callErr := s.generateWithTemplate(callCtx, chatModel, prompt, params)
+		if callErr != nil {
+			return "", fmt.Errorf("%s: %w", failure, callErr)
+		}
+		cp.Save(stage, hash, []byte(raw))
+		return raw, nil
+	}
+
 	entities, concepts, err := s.extractCombinedAcrossSegments(
 		ctx, segments, oldPageSlugs, false, segmentParallel,
 		func(callCtx context.Context, segContent string) (string, error) {
-			raw, callErr := s.generateWithTemplate(callCtx, chatModel, agent.WikiCandidateSlugPrompt, map[string]string{
+			return cachedGenerate(callCtx, types.WikiStagePass0, agent.WikiCandidateSlugPrompt, map[string]string{
 				"Content":             segContent,
 				"Language":            lang,
 				"PreviousSlugs":       prevSlugsText,
@@ -104,27 +125,16 @@ func (s *wikiIngestService) extractCandidateSlugs(
 				"GranularityGuidance": granularityGuidance,
 				"CustomInstructions":  extractionInstructions,
 				"InstructionScope":    "wiki_extraction",
-			})
-			if callErr != nil {
-				return "", fmt.Errorf("candidate slug extraction failed: %w", callErr)
-			}
-			return raw, nil
+			}, "candidate slug extraction failed")
 		},
 		func(callCtx context.Context, segContent string) (string, error) {
-			raw, callErr := s.generateWithTemplate(
-				callCtx, chatModel, agent.WikiKnowledgeExtractPrompt,
-				map[string]string{
-					"Content":            segContent,
-					"Language":           lang,
-					"PreviousSlugs":      prevSlugsText,
-					"CustomInstructions": extractionInstructions,
-					"InstructionScope":   "wiki_extraction",
-				},
-			)
-			if callErr != nil {
-				return "", fmt.Errorf("segment fallback extraction failed: %w", callErr)
-			}
-			return raw, nil
+			return cachedGenerate(callCtx, types.WikiStagePass0Fallback, agent.WikiKnowledgeExtractPrompt, map[string]string{
+				"Content":            segContent,
+				"Language":           lang,
+				"PreviousSlugs":      prevSlugsText,
+				"CustomInstructions": extractionInstructions,
+				"InstructionScope":   "wiki_extraction",
+			}, "segment fallback extraction failed")
 		},
 	)
 	if err != nil {
@@ -350,6 +360,7 @@ func (s *wikiIngestService) classifyChunkCitations(
 	chunks []*types.Chunk,
 	lang string,
 	batchCtx *WikiBatchContext,
+	cp *wikiStageCheckpoint,
 ) (map[string][]string, []newSlugFromCitation, int) {
 	cands := citationCandidatesFromItems(entities, concepts)
 	if len(cands) == 0 {
@@ -408,14 +419,28 @@ func (s *wikiIngestService) classifyChunkCitations(
 
 		eg.Go(func() error {
 			chunksXML := renderChunksXML(batch)
-			raw, err := s.generateWithTemplate(ectx, chatModel, agent.WikiChunkCitationPrompt, map[string]string{
+			params := map[string]string{
 				"CandidateSlugs": candidatesXML,
 				"ChunksXML":      chunksXML,
 				"Language":       lang,
-			})
-			if err != nil {
-				logger.Warnf(ectx, "wiki ingest: citation batch %d failed: %v", batchIdx, err)
-				return nil // don't abort peer batches
+			}
+			// Content-addressed per-batch cache: a restart resumes the citation
+			// pass at the batches that never completed instead of re-running all
+			// of them. The batch's handle table is rebuilt identically (same
+			// chunk order → same c000… handles), so a reused raw output resolves
+			// to the same real chunk IDs below.
+			hash := wikiStageInputHash(agent.WikiChunkCitationPrompt, params)
+			var raw string
+			if cached, ok := cp.Get(types.WikiStageCitation, hash); ok {
+				raw = string(cached)
+			} else {
+				var err error
+				raw, err = s.generateWithTemplate(ectx, chatModel, agent.WikiChunkCitationPrompt, params)
+				if err != nil {
+					logger.Warnf(ectx, "wiki ingest: citation batch %d failed: %v", batchIdx, err)
+					return nil // don't abort peer batches
+				}
+				cp.Save(types.WikiStageCitation, hash, []byte(raw))
 			}
 			raw = cleanLLMJSON(raw)
 

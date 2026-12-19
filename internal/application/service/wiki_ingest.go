@@ -1614,6 +1614,20 @@ type WikiBatchContext struct {
 	// round-trip. Values are []*types.WikiPageLite, including empty slices
 	// for confirmed misses.
 	identityPages sync.Map
+
+	// stageCheckpoints 持有每个 pending op 的内容寻址 Map 缓存（Pass 0 段落、
+	// 引用批次）。在 Map 启动前一次性建好，之后并发 Map 只读，无需加锁。
+	// 没有持久领取（Lite/旧路径/单测）时为 nil，缓存自然禁用。
+	stageCheckpoints map[int64]*wikiStageCheckpoint
+}
+
+// StageCheckpoint 返回某个 pending op 的 Map 阶段缓存句柄；未启用时返回 nil，
+// 调用方无需判空即可命中"无缓存"语义。
+func (b *WikiBatchContext) StageCheckpoint(pendingOpID int64) *wikiStageCheckpoint {
+	if b == nil {
+		return nil
+	}
+	return b.stageCheckpoints[pendingOpID]
 }
 
 // SegmentParallelOrDefault returns the batch's resolved segment parallelism,
