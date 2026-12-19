@@ -13,7 +13,6 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/Tencent/WeKnora/internal/logger"
-	"github.com/Tencent/WeKnora/internal/modelgov"
 	"github.com/Tencent/WeKnora/internal/models/chat"
 	"github.com/Tencent/WeKnora/internal/types"
 )
@@ -616,7 +615,9 @@ func (p *modelPoolChat) observe(ctx context.Context, slot modelPoolSlot, pooled 
 		logger.Warnf(ctx, "[ModelPool] slot=%s model=%s key_fp=%s rate-limited (429); parked until %s (%s) err=%v",
 			slot.slotID, slot.model.Name, slot.keyFP, until.Format("2006-01-02 15:04"),
 			time.Until(until).Round(time.Minute), err)
-	case (status >= 400 && status < 600) || errors.Is(err, modelgov.ErrCircuit):
+	case errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
+		// Caller-side cancellation: nothing to learn about this slot.
+	default:
 		backoff, strikes := tripModelPoolSlot(ctx, p.svc.rdb, p.tenantID, slot.slotID)
 		logger.Warnf(ctx, "[ModelPool] slot=%s model=%s key_fp=%s failed status=%d backoff=%s strikes=%d err=%v",
 			slot.slotID, slot.model.Name, slot.keyFP, status, backoff.Round(time.Second), strikes, err)
@@ -637,8 +638,15 @@ func poolSlotRetryable(err error) bool {
 	if err == nil {
 		return false
 	}
-	status := httpStatusFromErr(err)
-	return (status >= 400 && status < 600) || errors.Is(err, modelgov.ErrCircuit)
+	// Never fail over on caller cancellation/deadline: replaying elsewhere
+	// would burn another slot on a call nobody is waiting for any more.
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	// Any other failure — HTTP status, governance circuit, or a local
+	// config/transport error with no HTTP status (e.g. a bad base_url failing
+	// the SSRF check) — must not fail the logical call: try the next ready key.
+	return true
 }
 
 func (p *modelPoolChat) Chat(
