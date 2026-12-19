@@ -37,7 +37,7 @@ func newMeteredWikiBatch(
 func TestWikiIngestCostBounds(t *testing.T) {
 	for _, mode := range []string{"lite", "redis"} {
 		expected := map[string]int{
-			"normal": 6, "once": 7, "conflict": 8, "handoff": 6, "table": 7, "long": 5, "checkpoint": 4, "auth": 1,
+			"normal": 6, "once": 7, "conflict": 8, "handoff": 6, "table": 7, "long": 4, "checkpoint": 4, "auth": 1,
 		}
 		for scenario, want := range expected {
 			t.Run(mode+"/"+scenario, func(t *testing.T) {
