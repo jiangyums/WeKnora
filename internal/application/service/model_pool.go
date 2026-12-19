@@ -437,51 +437,6 @@ func resetModelPoolSlot(ctx context.Context, rdb *redis.Client, tenantID uint64,
 	_ = modelPoolResetScript.Run(ctx, rdb, []string{bkKey, bksKey}, slotID).Err()
 }
 
-// modelPoolDailyResetHour is the local hour at which daily provider quotas
-// reset (OpenRouter free tier resets at 00:00 UTC, i.e. 08:00 in Asia/Shanghai;
-// the process runs with the deployment TZ). A 429'd slot is parked until this
-// boundary instead of being retried on an exponential ladder.
-const modelPoolDailyResetHour = 8
-
-// nextModelPoolDailyReset returns the next 08:00 in the process's local zone.
-func nextModelPoolDailyReset(now time.Time) time.Time {
-	reset := time.Date(now.Year(), now.Month(), now.Day(), modelPoolDailyResetHour, 0, 0, 0, now.Location())
-	if !reset.After(now) {
-		reset = reset.Add(24 * time.Hour)
-	}
-	return reset
-}
-
-// modelPoolParkScript parks a slot until a fixed deadline and clears its strike
-// count, so a quota-limited key is not retried again today and starts fresh
-// after the daily reset.
-//
-// KEYS[1] = backoff hash, KEYS[2] = strikes hash
-// ARGV[1] = slot ID, ARGV[2] = backoff_until_ms
-var modelPoolParkScript = redis.NewScript(`
-redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
-redis.call('HDEL', KEYS[2], ARGV[1])
-redis.call('EXPIRE', KEYS[1], 172800)
-return 1
-`)
-
-// parkModelPoolRateLimitedSlot parks one slot until the next daily reset and
-// returns that deadline. A 429 means the key's quota is spent: retrying it on
-// the exponential ladder (1m..2h) only wastes provider calls and keeps
-// churning, so it is sat out until the boundary instead.
-func parkModelPoolRateLimitedSlot(
-	ctx context.Context, rdb *redis.Client, tenantID uint64, slotID string,
-) time.Time {
-	if rdb == nil {
-		return time.Time{}
-	}
-	_, bkKey, bksKey, _ := modelPoolRedisKeys(tenantID)
-	until := nextModelPoolDailyReset(time.Now())
-	_ = modelPoolParkScript.Run(ctx, rdb, []string{bkKey, bksKey},
-		slotID, until.UnixMilli()).Err()
-	return until
-}
-
 // modelPoolChat is a chat.Chat facade that dispatches each call to one slot of
 // the workspace's background model pool.
 type modelPoolChat struct {
@@ -595,11 +550,13 @@ func (p *modelPoolChat) prepare(ctx context.Context) (modelPoolSlot, chat.Chat, 
 	return slot, c, true, release, nil
 }
 
-// observe records the outcome of a pooled call. Success clears strikes; a
-// governance circuit and other 4xx/5xx back the slot off on an exponential
-// ladder; a 429 (quota/rate limit) parks the slot until the next daily reset
-// instead (see parkModelPoolRateLimitedSlot), because replaying a spent quota
-// cannot succeed today.
+// observe records the outcome of a pooled call. Success clears strikes; any
+// failure — including a 429 (quota/rate limit) — backs the slot off on an
+// exponential ladder (1m..2h, cap). We deliberately do NOT park a 429'd slot
+// until a fixed daily boundary: that over-parked keys whose reset was seconds
+// or a couple of hours away (e.g. a provider saying "retry in 14s"), needlessly
+// sidelining usable capacity. A short-lived throttle now recovers in minutes; a
+// spent daily quota backs off (capped) until the provider frees the key again.
 func (p *modelPoolChat) observe(ctx context.Context, slot modelPoolSlot, pooled bool, err error) {
 	if !pooled || p.svc.rdb == nil || ctx.Err() != nil {
 		return
@@ -610,11 +567,6 @@ func (p *modelPoolChat) observe(ctx context.Context, slot modelPoolSlot, pooled 
 	}
 	status := httpStatusFromErr(err)
 	switch {
-	case status == 429:
-		until := parkModelPoolRateLimitedSlot(ctx, p.svc.rdb, p.tenantID, slot.slotID)
-		logger.Warnf(ctx, "[ModelPool] slot=%s model=%s key_fp=%s rate-limited (429); parked until %s (%s) err=%v",
-			slot.slotID, slot.model.Name, slot.keyFP, until.Format("2006-01-02 15:04"),
-			time.Until(until).Round(time.Minute), err)
 	case errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
 		// Caller-side cancellation: nothing to learn about this slot.
 	default:
