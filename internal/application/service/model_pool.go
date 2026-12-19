@@ -575,7 +575,7 @@ func (p *modelPoolChat) observe(ctx context.Context, slot modelPoolSlot, pooled 
 	switch {
 	case status == 429:
 		until := parkModelPoolRateLimitedSlot(ctx, p.svc.rdb, p.tenantID, slot.slotID)
-		logger.Warnf(ctx, "[ModelPool] slot=%s model=%s rate-limited (429); parked until %s (%s)",
+		logger.Warnf(ctx, "[ModelPool] slot=%s model=%s rate-limited (429); parked until %s (%s) err=%v",
 			slot.slotID, slot.model.Name, until.Format("2006-01-02 15:04"),
 			time.Until(until).Round(time.Minute), err)
 	case (status >= 400 && status < 600) || errors.Is(err, modelgov.ErrCircuit):
