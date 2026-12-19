@@ -303,6 +303,7 @@ func TestWikiFinalizeDoesNotRepeatIndex(t *testing.T) {
 			&types.WikiIngestResult{},
 			&types.WikiIngestPlan{},
 			&types.WikiIngestPageProgress{},
+			&types.WikiIngestStageCheckpoint{},
 		),
 	)
 	s.progressRepo = s.pendingRepo.(interfaces.WikiIngestProgressRepository)
@@ -358,6 +359,7 @@ func TestWikiHousekeepingCannotResetPlanBudget(t *testing.T) {
 			&types.WikiIngestResult{},
 			&types.WikiIngestPlan{},
 			&types.WikiIngestPageProgress{},
+			&types.WikiIngestStageCheckpoint{},
 		),
 	)
 	s.progressRepo = s.pendingRepo.(interfaces.WikiIngestProgressRepository)
@@ -440,6 +442,7 @@ func TestWikiMissingModelCanBeRecovered(t *testing.T) {
 			&types.WikiIngestResult{},
 			&types.WikiIngestPlan{},
 			&types.WikiIngestPageProgress{},
+			&types.WikiIngestStageCheckpoint{},
 		),
 	)
 	require.NoError(t, db.Exec(housekeepingSpansDDL).Error)
