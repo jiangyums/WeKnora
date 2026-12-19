@@ -520,12 +520,15 @@ func (b *wikiProgressBatch) reduce(
 	}
 	ctx = b.meter(ctx, commit.Claims...)
 	changed, kind, additionFailed, deferred, err := call(types.WithWikiPageProgressCommit(ctx, &commit), updates)
-	reason := wikiStopReason(err)
+	stopErr := err
 	if deferred {
-		reason = wikiStopReason(ErrWikiWriteDroppedTableRows)
+		stopErr = ErrWikiWriteDroppedTableRows
 	}
-	for _, claim := range commit.Claims {
-		b.stop(claim.PendingOpID, reason)
+	// Archive only terminal failures; provider/transport errors retry in place.
+	if reason := wikiStopReason(stopErr); reason != "" && wikiStopTerminal(stopErr) {
+		for _, claim := range commit.Claims {
+			b.stop(claim.PendingOpID, reason)
+		}
 	}
 	if err != nil || deferred || additionFailed {
 		return changed, kind, additionFailed, deferred, err

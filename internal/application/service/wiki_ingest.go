@@ -264,6 +264,13 @@ return 0
 	// a 2s base we wait 2s, 4s, 8s between attempts.
 	wikiLLMBackoffBase = 2 * time.Second
 
+	// wikiLLMCallTimeout bounds a single provider request. A hung external call
+	// (network stall, no response) then fails with a deadline error instead of
+	// freezing the whole batch: isTransientLLMError treats it as retryable, and
+	// the model pool backs the slot off and tries another. Generous enough for
+	// slow legitimate synthesis calls (a large dedup/segment can take minutes).
+	wikiLLMCallTimeout = 10 * time.Minute
+
 	// wikiTaskType is the task_type stamp used in task_pending_ops and
 	// task_dead_letters rows for this pipeline. Stable across the lifetime
 	// of any pending op so the follow-up consumer can pull it back.
@@ -3018,7 +3025,9 @@ func (s *wikiIngestService) generateWithTemplateResult(
 				if err := meter.record(ctx, 1, 0); err != nil {
 					return nil, err
 				}
-				response, callErr := chatModel.Chat(ctx, msgs, opts)
+				attemptCtx, cancelAttempt := context.WithTimeout(ctx, wikiLLMCallTimeout)
+				response, callErr := chatModel.Chat(attemptCtx, msgs, opts)
+				cancelAttempt()
 				denied := meter.observeAuthorization(callErr)
 				if response != nil {
 					usage := response.Usage

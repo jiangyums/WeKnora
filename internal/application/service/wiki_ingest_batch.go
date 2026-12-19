@@ -739,7 +739,12 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
 			if err != nil {
 				mapMu.Lock()
 				if progress != nil {
-					progress.stop(op.dbID, wikiStopReason(err))
+					// Archive only terminal (auth/config/content) failures; a
+					// provider/transport failure retries in place, so a flaky
+					// pool accumulates progress instead of forcing a re-queue.
+					if reason := wikiStopReason(err); reason != "" && wikiStopTerminal(err) {
+						progress.stop(op.dbID, reason)
+					}
 				}
 				ingestFailed++
 				failedOps = append(failedOps, op)

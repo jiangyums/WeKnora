@@ -144,6 +144,28 @@ func wikiStopReason(err error) string {
 	return ""
 }
 
+// wikiStopTerminal reports whether a wiki error is a terminal configuration or
+// content problem that retrying cannot fix, and therefore should archive the
+// document. Provider/transport/rate-limit failures are deliberately NOT
+// terminal: they are retried in place (bounded by wikiDocumentAttempts) so a
+// flaky model pool does not force a manual re-queue for every transient
+// failure. This also means a long document converges by accumulating completed
+// stages across retries instead of being archived after the first hiccup.
+func wikiStopTerminal(err error) bool {
+	switch {
+	case wikiAuthorizationDenied(err):
+		return true
+	case errors.Is(err, repository.ErrWikiPageConflict),
+		errors.Is(err, types.ErrWikiPageBudget),
+		errors.Is(err, ErrWikiWriteDroppedTableRows),
+		errors.Is(err, errWikiRewriteQuality),
+		errors.Is(err, errWikiPageRewriteTruncated),
+		errors.Is(err, errWikiInputLimit):
+		return true
+	}
+	return false
+}
+
 func (b *wikiProgressBatch) stop(id int64, reason string) {
 	if reason != "" {
 		b.stopped.LoadOrStore(id, reason)
