@@ -1616,6 +1616,34 @@ type WikiBatchContext struct {
 	identityPages sync.Map
 }
 
+// SegmentParallelOrDefault returns the batch's resolved segment parallelism,
+// falling back to the code default. Safe on a nil receiver so callers that
+// sometimes run without a batch context keep working.
+func (b *WikiBatchContext) SegmentParallelOrDefault(fallback int) int {
+	if b == nil || b.SegmentParallel <= 0 {
+		return fallback
+	}
+	return b.SegmentParallel
+}
+
+// CitationParallelOrDefault returns the batch's resolved citation-batch
+// parallelism, falling back to the code default. Safe on a nil receiver.
+func (b *WikiBatchContext) CitationParallelOrDefault(fallback int) int {
+	if b == nil || b.CitationParallel <= 0 {
+		return fallback
+	}
+	return b.CitationParallel
+}
+
+// CitationBatchRunesOrDefault returns the batch's resolved citation batch
+// rune budget, falling back to the code default. Safe on a nil receiver.
+func (b *WikiBatchContext) CitationBatchRunesOrDefault(fallback int) int {
+	if b == nil || b.CitationBatchRunes <= 0 {
+		return fallback
+	}
+	return b.CitationBatchRunes
+}
+
 // SlugUpdate represents a single update operation for a specific slug
 type SlugUpdate struct {
 	Slug        string
