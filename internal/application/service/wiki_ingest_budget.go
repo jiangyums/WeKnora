@@ -14,7 +14,13 @@ import (
 
 // Includes the first execution. Neither a new trigger nor a reclaimed lease
 // refreshes this allowance. A manual resume starts a new bounded run.
-const wikiDocumentAttempts = 3
+//
+// Long documents need many passes under a rate-limited model pool; with the
+// content-addressed Map checkpoints each pass resumes rather than redoing the
+// whole Map, so a document converges by accumulating completed segments/batches
+// across attempts. The budget is the bound that stops a genuinely broken
+// document; a generous value lets a large document finish overnight.
+const wikiDocumentAttempts = 10
 
 // Keep a separate finite allowance for busy pages. The scheduled follow-up
 // waits another 30 seconds, but other workers can pick up a released claim.
