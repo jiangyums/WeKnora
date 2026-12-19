@@ -20,8 +20,10 @@ import (
 const (
 	// maxLongDocSegmentConcurrency bounds parallel LLM calls across segments of
 	// a single long document so one oversized upload cannot monopolize the
-	// synthesis model (mirrors maxCitationBatchConcurrency).
-	maxLongDocSegmentConcurrency = 4
+	// synthesis model (mirrors maxCitationBatchConcurrency). Each parallel
+	// segment call lands on a distinct model-pool slot/key (one key = one
+	// in-flight call), so this is also the per-document worker count.
+	maxLongDocSegmentConcurrency = 8
 
 	// maxSummaryReduceRounds caps hierarchical reduction passes when segment
 	// summaries collectively exceed maxContentForWiki, preventing runaway loops
