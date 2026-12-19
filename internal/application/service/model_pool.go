@@ -414,14 +414,10 @@ func (s *modelService) newModelPoolChat(ctx context.Context, tenantID uint64, re
 }
 
 // useModelPool reports whether this call site should use the background model
-// pool. Interactive traffic, private evaluation, debug probes and stages that
-// opt out through WithModelPoolBypass (Wiki synthesis) keep their explicitly
-// selected model.
+// pool. Interactive traffic, private evaluation and debug probes keep their
+// explicitly selected model.
 func (s *modelService) useModelPool(ctx context.Context, tenantID uint64) bool {
 	if s.rdb == nil || !types.IsBackgroundTask(ctx) {
-		return false
-	}
-	if types.ModelPoolBypass(ctx) {
 		return false
 	}
 	if types.PrivateEvaluation(ctx) {

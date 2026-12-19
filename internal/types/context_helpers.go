@@ -102,29 +102,6 @@ func IsEmbedQuery(ctx context.Context) bool {
 	return v
 }
 
-// modelPoolBypassContextKey marks a background call site that must use its
-// explicitly configured model instead of the workspace chat model pool.
-//
-// Low-level LLM serving to external providers is right for most background
-// work, but Wiki synthesis is a single-call stage with a strict-JSON output
-// contract and a dedicated writer model (wiki_config.synthesis_model_id).
-// Routing it through the pool let one flaky/location-blocked/rate-limited slot
-// fail an entire page or document. Marking the model lookup opts it out; every
-// other background stage keeps using the pool.
-type modelPoolBypassContextKey struct{}
-
-// WithModelPoolBypass marks ctx as opting out of the background model pool for
-// model lookups performed under it.
-func WithModelPoolBypass(ctx context.Context) context.Context {
-	return context.WithValue(ctx, modelPoolBypassContextKey{}, true)
-}
-
-// ModelPoolBypass reports whether ctx was marked with WithModelPoolBypass.
-func ModelPoolBypass(ctx context.Context) bool {
-	v, _ := ctx.Value(modelPoolBypassContextKey{}).(bool)
-	return v
-}
-
 // TaskInitiator is the authenticated caller that submitted an asynchronous
 // task. Workers restore it into their context so audit entries describe who
 // initiated the operation, while tasks created by schedulers remain

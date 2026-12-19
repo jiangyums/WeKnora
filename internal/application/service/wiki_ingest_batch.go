@@ -444,10 +444,7 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
 	if synthesisModelID == "" {
 		modelErr = ErrModelNotFound
 	} else {
-		// Wiki synthesis stays on its configured model instead of the
-		// workspace chat model pool: strict-JSON prompts plus a single
-		// critical call per pass make pool-distributed flaky slots fatal.
-		chatModel, modelErr = s.modelService.GetChatModel(types.WithModelPoolBypass(ctx), synthesisModelID)
+		chatModel, modelErr = s.modelService.GetChatModel(ctx, synthesisModelID)
 	}
 	if modelErr != nil && s.progressRepo == nil {
 		exitStatus = "get_chat_model_failed"
@@ -1505,7 +1502,7 @@ func (s *wikiIngestService) ProcessWikiFinalize(ctx context.Context, t *asynq.Ta
 
 	indexRebuilt := false
 	if kb.IsWikiAutoGenerateEnabled() && changeDesc.Len() > 0 && synthesisModelID != "" {
-		chatModel, mErr := s.modelService.GetChatModel(types.WithModelPoolBypass(ctx), synthesisModelID)
+		chatModel, mErr := s.modelService.GetChatModel(ctx, synthesisModelID)
 		if mErr != nil {
 			logger.Warnf(ctx, "wiki finalize: get chat model failed: %v", mErr)
 		} else if err := s.rebuildIndexPage(ctx, chatModel, payload, changeDesc.String(), lang,
