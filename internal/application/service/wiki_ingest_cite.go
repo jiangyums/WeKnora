@@ -110,7 +110,12 @@ func (s *wikiIngestService) extractCandidateSlugs(
 		if callErr != nil {
 			return "", fmt.Errorf("%s: %w", failure, callErr)
 		}
-		cp.Save(stage, hash, []byte(raw))
+		// Cache only outputs that parse: a malformed segment must stay
+		// re-attemptable (possibly on a different pool model) instead of being
+		// frozen into a permanent skip on every later delivery.
+		if _, perr := parseSegmentedExtraction(raw); perr == nil {
+			cp.Save(stage, hash, []byte(raw))
+		}
 		return raw, nil
 	}
 
@@ -158,6 +163,17 @@ func (s *wikiIngestService) extractCandidateSlugs(
 	}
 
 	return entities, concepts, slugItems, nil
+}
+
+// parseSegmentedExtraction parses one segment's raw extraction output exactly the
+// way extractCombinedAcrossSegments does, so the checkpoint can decide whether the
+// output is worth caching (only well-formed results are kept).
+func parseSegmentedExtraction(raw string) (combinedExtraction, error) {
+	var parsed combinedExtraction
+	if err := json.Unmarshal([]byte(cleanLLMJSON(raw)), &parsed); err != nil {
+		return combinedExtraction{}, err
+	}
+	return parsed, nil
 }
 
 // chunkBatch groups chunks that will be sent in a single WikiChunkCitationPrompt call.
@@ -430,17 +446,17 @@ func (s *wikiIngestService) classifyChunkCitations(
 			// chunk order → same c000… handles), so a reused raw output resolves
 			// to the same real chunk IDs below.
 			hash := wikiStageInputHash(agent.WikiChunkCitationPrompt, params)
-			var raw string
-			if cached, ok := cp.Get(types.WikiStageCitation, hash); ok {
-				raw = string(cached)
-			} else {
+			raw, cached := "", false
+			if v, ok := cp.Get(types.WikiStageCitation, hash); ok {
+				raw, cached = string(v), true
+			}
+			if !cached {
 				var err error
 				raw, err = s.generateWithTemplate(ectx, chatModel, agent.WikiChunkCitationPrompt, params)
 				if err != nil {
 					logger.Warnf(ectx, "wiki ingest: citation batch %d failed: %v", batchIdx, err)
 					return nil // don't abort peer batches
 				}
-				cp.Save(types.WikiStageCitation, hash, []byte(raw))
 			}
 			raw = cleanLLMJSON(raw)
 
@@ -448,6 +464,11 @@ func (s *wikiIngestService) classifyChunkCitations(
 			if jerr := json.Unmarshal([]byte(raw), &parsed); jerr != nil {
 				logger.Warnf(ectx, "wiki ingest: citation batch %d parse failed: %v\nRaw: %s", batchIdx, jerr, raw)
 				return nil
+			}
+			// Cache only successfully-parsed batches so a historically malformed
+			// one can still be retried on a different pool model.
+			if !cached {
+				cp.Save(types.WikiStageCitation, hash, []byte(raw))
 			}
 
 			// Translate handles → real chunk UUIDs; drop unknown handles.
