@@ -93,6 +93,25 @@ func TestWikiStageCheckpointNilIsDisabled(t *testing.T) {
 	require.Equal(t, int64(0), saved)
 }
 
+// Raw LLM output is not always valid JSON (code fences, prose summaries), yet the
+// Postgres column is jsonb. The cache encodes the payload as a JSON string and
+// must round-trip the original text verbatim.
+func TestWikiStageCheckpointRoundTripsNonJSONPayload(t *testing.T) {
+	ctx := context.Background()
+	repo := &stageCheckpointFakeRepo{}
+	claim := stageCheckpointClaim()
+
+	raw := "```json\n{\"a\":1}\n``` 后面还有散文"
+	first := newWikiStageCheckpoint(ctx, repo, claim)
+	first.Save(types.WikiStageSummarySegment, "h", []byte(raw))
+	first.Flush()
+
+	second := newWikiStageCheckpoint(ctx, repo, claim)
+	got, ok := second.Get(types.WikiStageSummarySegment, "h")
+	require.True(t, ok)
+	require.Equal(t, raw, string(got), "non-JSON payload must survive a JSON-string round-trip")
+}
+
 func TestWikiStageCheckpointThresholdFlushes(t *testing.T) {
 	ctx := context.Background()
 	repo := &stageCheckpointFakeRepo{}

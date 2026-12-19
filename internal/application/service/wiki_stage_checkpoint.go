@@ -102,8 +102,14 @@ func (c *wikiStageCheckpoint) loadOnceDo() {
 		}
 		c.mu.Lock()
 		for i := range rows {
-			c.mem[wikiStageCheckpointKey(rows[i].Stage, rows[i].InputHash)] =
-				append(json.RawMessage(nil), rows[i].Payload...)
+			// Payload is stored as a JSON string (see Save); decode back to the
+			// original text. A row written by an older binary as raw jsonb is read
+			// back verbatim as a fallback.
+			var text string
+			if err := json.Unmarshal(rows[i].Payload, &text); err != nil {
+				text = string(rows[i].Payload)
+			}
+			c.mem[wikiStageCheckpointKey(rows[i].Stage, rows[i].InputHash)] = json.RawMessage([]byte(text))
 		}
 		c.mu.Unlock()
 	})
@@ -124,18 +130,24 @@ func (c *wikiStageCheckpoint) Get(stage, inputHash string) (json.RawMessage, boo
 	return raw, ok
 }
 
-// Save 记录一次 LLM 原始输出。到达批阈值时同步落盘；批次外的落盘交给阶段收尾的
-// Flush。缓存写入永远 best-effort。
+// Save 记录一次 LLM 原始输出。payload 可能是任意 LLM 文本（原始 JSON、摘要段落…），
+// 未必是合法 JSON，而列在 Postgres 上是 jsonb：因此统一编码成 JSON 字符串存储，
+// 读取时再解码。到达批阈值时同步落盘；批次外的落盘交给阶段收尾的 Flush。
 func (c *wikiStageCheckpoint) Save(stage, inputHash string, raw []byte) {
 	if c == nil || len(raw) == 0 {
 		return
 	}
-	payload := append(json.RawMessage(nil), raw...)
+	encoded, err := json.Marshal(string(raw))
+	if err != nil {
+		return
+	}
+	original := append(json.RawMessage(nil), raw...)
 	c.mu.Lock()
 	key := wikiStageCheckpointKey(stage, inputHash)
-	c.mem[key] = payload
+	c.mem[key] = original
 	c.dirty[key] = types.WikiIngestStageCheckpoint{
-		PendingOpID: c.claim.PendingOpID, Stage: stage, InputHash: inputHash, Payload: payload,
+		PendingOpID: c.claim.PendingOpID, Stage: stage, InputHash: inputHash,
+		Payload: json.RawMessage(encoded),
 	}
 	flush := len(c.dirty) >= wikiStageCheckpointFlushBatch
 	c.mu.Unlock()
