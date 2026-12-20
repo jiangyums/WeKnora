@@ -37,7 +37,6 @@ ReadResult.PageTexts（MinerU content_list 按 page_idx 分组；无 PageTexts �
 EPUB + TXT 双产出（纯 CPU，无模型调用）
    ├─ EPUB：每页一文件 page-N.xhtml，锚点 id="page-N"
    ├─ TXT：同源页文本纯文本，每页前加【第 N 页】标记行（跨书搜索用）
-   ├─ 每页一文件 page-N.xhtml，锚点 id="page-N"（N = 原文页码，1-based）
    ├─ nav 文档 page-list：N → page-N.xhtml（阅读器按原文页码跳转）
    ├─ 章名 = "原文第 N 页"（该页首个标题非空时前缀标题文本）
    ├─ GFM 表格 → HTML table（阅读器渲染）
