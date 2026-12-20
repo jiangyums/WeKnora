@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-func readEPUB(t *testing.T, raw []byte) *zip.ReadCloser {
+func readEPUB(t *testing.T, raw []byte) *zip.Reader {
 	t.Helper()
 	zr, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
 	if err != nil {
@@ -18,7 +18,7 @@ func readEPUB(t *testing.T, raw []byte) *zip.ReadCloser {
 	return zr
 }
 
-func epubEntry(t *testing.T, zr *zip.ReadCloser, name string) string {
+func epubEntry(t *testing.T, zr *zip.Reader, name string) string {
 	t.Helper()
 	for _, f := range zr.File {
 		if f.Name == name {
@@ -48,7 +48,6 @@ func TestBuildEPUBStructure(t *testing.T) {
 		t.Fatalf("build: %v", err)
 	}
 	zr := readEPUB(t, raw)
-	defer zr.Close()
 
 	if len(zr.File) == 0 {
 		t.Fatal("empty zip")
