@@ -2163,6 +2163,48 @@ func (h *KnowledgeHandler) DownloadKnowledgeFile(c *gin.Context) {
 	}
 }
 
+// DownloadKnowledgeEbook godoc
+// @Summary      下载文字版电子书
+// @Description  下载解析后生成的文字版 EPUB（按原文页码组织，不含图片）
+// @Tags         知识管理
+// @Accept       json
+// @Produce      application/epub+zip
+// @Param        id   path      string  true  "知识ID"
+// @Success      200  {file}    file    "EPUB 内容"
+// @Failure      404  {object}  errors.AppError  "该文档没有文字版电子书"
+// @Security     Bearer
+// @Security     ApiKeyAuth
+// @Router       /knowledge/{id}/ebook [get]
+func (h *KnowledgeHandler) DownloadKnowledgeEbook(c *gin.Context) {
+	ctx := c.Request.Context()
+
+	id := secutils.SanitizeForLog(c.Param("id"))
+	if id == "" {
+		logger.Error(ctx, "Knowledge ID is empty")
+		c.Error(errors.NewBadRequestError("Knowledge ID cannot be empty"))
+		return
+	}
+	// The artifact is derived parsed content, not the original file, but it
+	// is a full-text download: keep the download boundary (Contributor).
+	_, effCtx, err := h.resolveKnowledgeAndValidateKBAccess(c, id, types.OrgRoleEditor)
+	if err != nil {
+		c.Error(err)
+		return
+	}
+	file, filename, err := h.kgService.GetKnowledgeEbook(effCtx, id)
+	if err != nil {
+		logger.ErrorWithFields(ctx, err, nil)
+		c.Error(err)
+		return
+	}
+	if err := filetransport.Serve(c.Writer, c.Request, file, filetransport.Options{
+		Filename: filename, Download: true, ContentType: "application/epub+zip", CacheControl: "private, no-store",
+	}); err != nil {
+		logger.Errorf(ctx, "Failed to send ebook: %v", err)
+	}
+}
+
+
 // PreviewKnowledgeFile godoc
 // @Summary      预览知识文件
 // @Description  返回知识条目关联的原始文件，Content-Type 根据文件类型设置，用于浏览器内嵌预览

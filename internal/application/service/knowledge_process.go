@@ -1953,6 +1953,11 @@ func (s *knowledgeService) ProcessDocument(ctx context.Context, t *asynq.Task) e
 	if convertResult != nil {
 		sourceIndex = buildSourceIndex(parsedMarkdown, sourceBlocks, convertResult.MarkdownContent, storedImages)
 	}
+	// Step 2.6: text-only EPUB artifact (best-effort, switch-gated). Runs
+	// after source indexing so pages can be organized by original page
+	// number; never blocks indexing on failure.
+	s.generateEbookArtifact(ctx, kb, knowledge, convertResult, sourceIndex, eff)
+
 
 	// Step 3: Split into chunks using Go chunker. Line endings and inline
 	// HTML tables were normalized before image resolution above.

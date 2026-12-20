@@ -1685,6 +1685,7 @@ export default {
       fileTypePpt: 'プレゼンテーション',
       fileTypeExcel: 'Excelスプレッドシート',
       xlsxFirstRowAsHeader: '先頭行を列見出しとして扱い、各行のコンテキストに保持する',
+      generateEbook: '原文のページ番号順に構成したテキスト版 EPUB を生成する',
       fileTypeEbook: '電子書籍',
       fileTypeWebArchive: 'Webアーカイブ',
       fileTypeCsv: 'CSVファイル',

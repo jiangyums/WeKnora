@@ -49,11 +49,19 @@
             </t-select>
             <t-checkbox
               v-if="group.extensions.includes('xlsx') && getEngineForGroup(group.extensions) === 'builtin'"
-              class="xlsx-header-option"
+              class="parser-option-checkbox"
               :checked="getXLSXFirstRowAsHeader(group.extensions)"
               @change="(checked: boolean) => handleXLSXFirstRowAsHeaderChange(group.extensions, checked)"
             >
               {{ $t('kbSettings.parser.xlsxFirstRowAsHeader') }}
+            </t-checkbox>
+            <t-checkbox
+              v-if="isMinerUEngine(getEngineForGroup(group.extensions))"
+              class="parser-option-checkbox"
+              :checked="getGenerateEbook(group.extensions)"
+              @change="(checked: boolean) => handleGenerateEbookChange(group.extensions, checked)"
+            >
+              {{ $t('kbSettings.parser.generateEbook') }}
             </t-checkbox>
             <div v-if="!hasAvailableEngine(group.extensions)" class="no-engine-warning">
               <a class="go-settings" @click.prevent="goToParserSettings">{{ $t('kbSettings.parser.goConfig') }}</a>
@@ -86,6 +94,7 @@ export interface ParserEngineRule {
   file_types: string[]
   engine: string
   xlsx_first_row_as_header?: boolean
+  generate_ebook?: boolean
 }
 
 interface EngineOption {
@@ -299,6 +308,9 @@ function handleEngineChange(extensions: string[], engine: string) {
       ...(currentRule?.xlsx_first_row_as_header !== undefined
         ? { xlsx_first_row_as_header: currentRule.xlsx_first_row_as_header }
         : {}),
+      ...(currentRule?.generate_ebook !== undefined
+        ? { generate_ebook: currentRule.generate_ebook }
+        : {}),
     })
   }
   localEngineRules.value = otherRules
@@ -325,6 +337,28 @@ function handleXLSXFirstRowAsHeaderChange(extensions: string[], checked: boolean
   emit('update:parserEngineRules', rules)
 }
 
+const mineruEngines = new Set(['mineru', 'mineru_cloud'])
+
+// The ebook artifact is generated only by the MinerU engines; the switch is
+// hidden for every other engine so it cannot promise a book nothing will make.
+function isMinerUEngine(engine: string): boolean {
+  return mineruEngines.has(engine)
+}
+
+function getGenerateEbook(extensions: string[]): boolean {
+  return getRuleForGroup(extensions)?.generate_ebook === true
+}
+
+function handleGenerateEbookChange(extensions: string[], checked: boolean) {
+  const rules = buildCompleteRules()
+  const rule = rules.find(item => item.file_types.some(fileType => extensions.includes(fileType)))
+  if (!rule) return
+
+  rule.generate_ebook = checked
+  localEngineRules.value = rules
+  emit('update:parserEngineRules', rules)
+}
+
 function buildCompleteRules(): ParserEngineRule[] {
   const rules: ParserEngineRule[] = []
   for (const group of fileTypeGroups.value) {
@@ -337,6 +371,9 @@ function buildCompleteRules(): ParserEngineRule[] {
         engine,
         ...(currentRule?.xlsx_first_row_as_header !== undefined
           ? { xlsx_first_row_as_header: currentRule.xlsx_first_row_as_header }
+          : {}),
+        ...(currentRule?.generate_ebook !== undefined
+          ? { generate_ebook: currentRule.generate_ebook }
           : {}),
       })
       const uncovered = group.extensions.filter(ext => !covered.includes(ext))
@@ -505,7 +542,7 @@ watch(() => props.parserEngineRules, (v) => {
   width: 280px;
 }
 
-.xlsx-header-option {
+.parser-option-checkbox {
   align-self: stretch;
 
   :deep(.t-checkbox) {

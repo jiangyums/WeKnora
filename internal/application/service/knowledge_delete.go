@@ -689,6 +689,25 @@ func (s *knowledgeService) executeKnowledgeDelete(plan *knowledgeDeletePlan, sin
 			}
 		}
 	}
+	// Delete per-knowledge EPUB artifacts recorded by the ebook branch.
+	// Each artifact belongs to exactly one knowledge row, so there is no
+	// shared-owner check to run — a failure here only orphans one file.
+	for _, knowledge := range knowledgeList {
+		artifactPath, ok := knowledgeEbookPath(knowledge)
+		if !ok {
+			continue
+		}
+		fSvc := kbPathResolvers[knowledge.KnowledgeBaseID](artifactPath)
+		if bad, err := isUnresolvedFileService(fSvc); bad {
+			logger.GetLogger(ctx).WithField("error", err).Errorf("DeleteKnowledge resolve ebook storage failed")
+			continue
+		}
+		if fSvc != nil {
+			if err := fSvc.DeleteFile(ctx, artifactPath); err != nil {
+				logger.GetLogger(ctx).WithField("error", err).Errorf("DeleteKnowledge delete ebook failed")
+			}
+		}
+	}
 	// Delete extracted images per KB, resolving self-describing resource:// and
 	// storage:// references to their own bound backend.
 	for kbID, urls := range kbImageURLs {

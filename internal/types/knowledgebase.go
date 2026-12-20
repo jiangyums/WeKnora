@@ -262,6 +262,11 @@ type ParserEngineRule struct {
 	// XLSXFirstRowAsHeader restores row-1 column context for flat XLSX tables.
 	// nil preserves the parser default; an explicit false disables the mode.
 	XLSXFirstRowAsHeader *bool `yaml:"xlsx_first_row_as_header,omitempty" json:"xlsx_first_row_as_header,omitempty" extensions:"x-agent"`
+	// GenerateEbook asks the ingestion pipeline to also produce a text-only
+	// EPUB (organized by original page number) for documents parsed by an
+	// external engine such as MinerU. nil/False keeps the default: no
+	// artifact. Best-effort — a generation failure never blocks indexing.
+	GenerateEbook *bool `yaml:"generate_ebook,omitempty" json:"generate_ebook,omitempty" extensions:"x-agent"`
 }
 
 // ChunkingConfig represents the document splitting configuration

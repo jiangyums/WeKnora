@@ -1688,6 +1688,7 @@ export default {
       fileTypePpt: 'Presentations',
       fileTypeExcel: 'Excel Spreadsheets',
       xlsxFirstRowAsHeader: 'Use the first row as column context for every row',
+      generateEbook: 'Generate a text-only EPUB organized by original page number',
       fileTypeEbook: 'E-books',
       fileTypeWebArchive: 'Web Archives',
       fileTypeCsv: 'CSV Files',
