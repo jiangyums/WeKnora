@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Tencent/WeKnora/internal/infrastructure/docparser"
 	"github.com/Tencent/WeKnora/internal/sourceloc"
 	"github.com/Tencent/WeKnora/internal/types"
 )
@@ -69,5 +70,45 @@ func TestSegmentPagesDegradesWithoutIndex(t *testing.T) {
 	}
 	if pages := segmentPagesByLocator(markdown, sourceloc.NewIndex(markdown, blocks)); len(pages) != 1 {
 		t.Errorf("non-pdf blocks must degrade to one page, got %+v", pages)
+	}
+}
+
+func TestPagesFromPageTexts(t *testing.T) {
+	// Parser-attributed pages keep every passage on its original page —
+	// the faithful path that does not depend on text alignment.
+	pts := []types.PageText{
+		{Page: 1, Text: "# 编者按\n\n正文1"},
+		{Page: 10, Text: "第十页正文"},
+		{Page: 50, Text: "   "}, // blank page dropped
+	}
+	pages := pagesFromPageTexts(pts)
+	if len(pages) != 2 {
+		t.Fatalf("pages = %d, want 2 (blank dropped)", len(pages))
+	}
+	if pages[0].PageNumber != 1 || pages[0].Title != "编者按" {
+		t.Errorf("page 1 = %+v", pages[0])
+	}
+	if pages[1].PageNumber != 10 {
+		t.Errorf("page numbers not preserved: %+v", pages)
+	}
+}
+
+func TestPagesToTextMarkers(t *testing.T) {
+	pages := []docparser.EPUBPage{
+		{PageNumber: 10, Markdown: "第十页正文"},
+		{PageNumber: 25, Markdown: "# 标题\n\n第二十五页"},
+	}
+	want := "【第 10 页】\n\n第十页正文\n\n【第 25 页】\n\n# 标题\n\n第二十五页\n\n"
+	if got := pagesToText(pages); got != want {
+		t.Errorf("pagesToText = %q, want %q", got, want)
+	}
+	if n := strings.Count(want, "【第"); n != 2 {
+		t.Errorf("marker count = %d, want 2", n)
+	}
+}
+
+func TestEbookTxtFileName(t *testing.T) {
+	if got := ebookTxtFileName("书.pdf"); got != "书.txt" {
+		t.Errorf("ebookTxtFileName = %q, want 书.txt", got)
 	}
 }

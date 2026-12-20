@@ -25,16 +25,18 @@ buildSourceIndex（页码索引就绪）             ← 约 1954 行
 ## 2. 数据流
 
 ```
-ReadResult.MarkdownContent + sourceIndex（页码映射）
+ReadResult.PageTexts（MinerU content_list 按 page_idx 分组；无 PageTexts 时回退 MarkdownContent + sourceIndex）
    │  触发条件（全部满足）：
    │    1. 解析引擎 ∈ {mineru, mineru_cloud}
    │    2. KB 配置开关开启（见 §4）
    │     （MinerU 输出不带 image_source_type，引擎 + 开关即触发条件）
    ▼
-markdown 按原文页码分段（sourceIndex 的 page locator → 区间切分）
+按页分组（优先 MinerU content_list 的 page_idx 直分组；无 PageTexts 时才回退 sourceIndex 区间切分）
+   ├─ 页文本落盘 <名>.pages.json（metadata 记 page_texts_path），重建电子书无需重解析
    ▼
-EPUB 打包（纯 CPU，无模型调用）
-   ├─ 每页一文件 page-N.xhtml，锚点 id="page-N"（N = 原文页码，1-based）
+EPUB + TXT 双产出（纯 CPU，无模型调用）
+   ├─ EPUB：每页一文件 page-N.xhtml，锚点 id="page-N"
+   ├─ TXT：同源页文本纯文本，每页前加【第 N 页】标记行（跨书搜索用）
    ├─ nav 文档 page-list：N → page-N.xhtml（阅读器按原文页码跳转）
    ├─ 章名 = "原文第 N 页"（该页首个标题非空时前缀标题文本）
    ├─ GFM 表格 → HTML table（阅读器渲染）
@@ -42,12 +44,12 @@ EPUB 打包（纯 CPU，无模型调用）
    ▼
 FileService.SaveBytes 落存储（与原文件同租户目录策略）
    ▼
-Knowledge.Metadata 记录：ebook_file_path / ebook_generated_at / ebook_source_engine / ebook_page_count
+Knowledge.Metadata 记录：ebook_file_path / ebook_txt_path / page_texts_path / ebook_generated_at / ebook_page_count
 ```
 
-**页码分段**：`sourceIndex` 给出每个 markdown 区间的原文页码（`SourceLocator.Type == "pdf"` 且 `Page` 有效），按页码升序切成页段。未落在任何 locator 区间内的文本（parser 未分类的碎块）归入前一页；首段之前的碎块归入第 1 页。总页数 = locator 最大页码。
+**页码分组（主路径）**：`ReadResult.PageTexts` 由 MinerU 转换器从 content_list 直接按 `page_idx` 分组填充（legacy / V1 / Tasks / Cloud 四个入口），页码归属直接来自版面分析——每段文字和原书同页，不经过任何文本匹配，因此不存在级联弃权（曾观测到 41 页连续块被 Align 跳过、整段文字塌进前一页）。电子书分支优先用它。页文本同时落盘为 `<名>.pages.json`，metadata 记 `page_texts_path`——以后重建电子书（换排版、修转换器）不必重解析。
 
-**降级**：`sourceIndex` 为 nil（MinerU 未返回 content_list、非 PDF/图片来源、或对齐失败）→ 不做页码结构，整篇一章、page-list 为空，metadata 记 `ebook_page_based=false`。页码结构是增强不是前提——扫描件场景（MinerU PDF 路径）必然有 content_list。
+**降级路径**：无 PageTexts（引擎不支持或 content_list 缺失）时回退 `segmentPagesByLocator`——用 sourceIndex 的 locator 区间切分，碎块归前一页；sourceIndex 也缺失则整篇一章。页码结构是增强不是前提。
 
 ## 3. EPUB 打包器（Go 侧，零新依赖）
 
@@ -70,6 +72,9 @@ OEBPS/style.css           ← 基础排版（可选）
 - **opf 元数据**：标题取 `knowledge.Title`，identifier 取 knowledge.ID（重解析幂等覆盖同一本书）。
 - **体积上限**：markdown 超限（如 5 MiB）拒绝打包并记日志，不产出半本电子书。
 
+### TXT 双产出
+
+电子书同时产出页码标记 TXT（`<原文件名去扩展名>.txt`）：与 EPUB 同源（同一份页文本），每页正文前加 `【第 N 页】` 标记行。用途与 EPUB 分工：**EPUB 用于读**（阅读器渲染、目录跳页），**TXT 用于搜**（多本书放同一文件夹即可跨书精确搜索，命中行看最近的页码标记就知道在哪页）。TXT 写入失败只记日志、不影响 EPUB（best-effort）；metadata 记 `ebook_txt_path`。当前下载端点只暴露 EPUB，TXT 作为导出产物供批量导出。
 ## 4. 触发与配置
 
 - **KB 级开关**（沿用 `parser_engine_rules` 机制，与解析引擎选择同处）：`generate_ebook: true/false`，**默认 false**——给所有文档多产一个文件是额外存储开销，扫描件场景才需要。前端在 `KBParserSettings.vue` 的引擎下拉旁渲染该开关，仅当该行引擎为 `mineru`/`mineru_cloud` 时显示；组件被 KB 设置弹窗、上传确认对话框、Agent 编辑三处共用，因此一处实现即三处出现。
@@ -78,7 +83,7 @@ OEBPS/style.css           ← 基础排版（可选）
 
 ## 5. 存储与下载暴露
 
-- 存储：`FileService.SaveBytes(ctx, epubBytes, tenantID, fileName, true)`，文件名 `<原文件名去扩展名>.epub`。路径写入 `Knowledge.Metadata`（JSON 列，无需迁移表结构）。
+- 存储：`FileService.SaveBytes(ctx, epubBytes, tenantID, fileName, false)`——**temp 必须为 false**：产物是永久下载品，temp=true 会被临时清理收集走（部署中实测踩过）。EPUB 与 TXT 两个文件都走此路径。metadata 键写入走 repo 的 metadata 列专用更新（`UpdateKnowledgeMetadata`），不能走整行保存——进度写路径（SaveParseProgress）不写 metadata 列，整行保存还会回退并发进度（实测踩过）。
 - 下载：新增 `GET /knowledge/{id}/ebook`（handler 复用 `GetKnowledgeFile` 的鉴权链路：租户校验 + KB 归属 + 只读分享可下载）。无 artifact 时返回 404 与明确文案。
 - 批量下载（`batch-download`）本期不改——电子书按单篇下载即可，避免批处理语义复杂化。
 
