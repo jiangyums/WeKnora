@@ -319,14 +319,14 @@ func tableToHTML(rows []string) string {
 	var b strings.Builder
 	b.WriteString("<table>\n<thead>\n<tr>")
 	for _, cell := range header {
-		b.WriteString("<th>" + inlineToHTML(cell) + "</th>")
+		b.WriteString("<th>" + inlineToHTML(strings.TrimSpace(cell)) + "</th>")
 	}
 	b.WriteString("</tr>\n</thead>\n<tbody>\n")
 	for _, r := range body {
 		b.WriteString("<tr>")
 		for i, cell := range r {
 			if i < len(header) {
-				b.WriteString("<td>" + inlineToHTML(cell) + "</td>")
+				b.WriteString("<td>" + inlineToHTML(strings.TrimSpace(cell)) + "</td>")
 			}
 		}
 		b.WriteString("</tr>\n")
