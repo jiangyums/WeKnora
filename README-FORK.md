@@ -255,3 +255,7 @@ cd /root/WeKnora && docker compose --profile docker-app --profile docker-fronten
   + 补 fork 新增的表；超时常量（`wikiIngestTaskTimeout` 等）保留 fork 版本。
 - 合并后必须跑：`CGO_ENABLED=1 go build ./...`、`go vet ./...`、以及 wiki/graph 相关
   `go test`（夹具与迁移编号问题只有测试能暴露）。
+- 撞号后不要只改号重跑：若 fork 的迁移**已在生产库应用过**（DB 版本号 >= 该迁移），改号重跑会撞“表已存在”。
+  正确做法是把 fork 的相关迁移**合并成一个幂等迁移**（如 `CREATE TABLE IF NOT EXISTS`），
+  既让已应用的库直接跳过、又对新库一步建成。222 实际踩过：versioned 146/147 与 upstream 撞号
+  → 合并为幂等 148，生产库 147→148 无感升级。
