@@ -301,7 +301,7 @@ func TestWikiFinalizeDoesNotRepeatIndex(t *testing.T) {
 		db.AutoMigrate(
 			&types.TaskDeadLetter{},
 			&types.WikiIngestResult{},
-			&types.WikiIngestMapStep{}, &types.WikiIngestPlan{},
+			&types.WikiIngestPlan{},
 			&types.WikiIngestPageProgress{},
 			&types.WikiIngestStageCheckpoint{},
 		),
@@ -357,7 +357,7 @@ func TestWikiHousekeepingCannotResetPlanBudget(t *testing.T) {
 		db.AutoMigrate(
 			&types.TaskDeadLetter{},
 			&types.WikiIngestResult{},
-			&types.WikiIngestMapStep{}, &types.WikiIngestPlan{},
+			&types.WikiIngestPlan{},
 			&types.WikiIngestPageProgress{},
 			&types.WikiIngestStageCheckpoint{},
 		),
@@ -440,7 +440,7 @@ func TestWikiMissingModelCanBeRecovered(t *testing.T) {
 		db.AutoMigrate(
 			&types.TaskDeadLetter{},
 			&types.WikiIngestResult{},
-			&types.WikiIngestMapStep{}, &types.WikiIngestPlan{},
+			&types.WikiIngestPlan{},
 			&types.WikiIngestPageProgress{},
 			&types.WikiIngestStageCheckpoint{},
 		),
