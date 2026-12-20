@@ -69,7 +69,7 @@ type citationPipelineOutcome struct {
 // facts per item; those will come from the chunk-citation pass instead.
 //
 // Returns (entities, concepts, slugItems, error). On LLM or parse failure it
-// returns an error 鈥?the caller can then fall back to the legacy extractor.
+// returns an error — the caller can then fall back to the legacy extractor.
 func (s *wikiIngestService) extractCandidateSlugs(
 	ctx context.Context,
 	chatModel chat.Chat,
@@ -195,7 +195,7 @@ func splitChunksIntoCitationBatches(chunks []*types.Chunk, runeBudget int) []chu
 	if runeBudget <= 0 {
 		runeBudget = maxRunesPerCitationBatch
 	}
-	// Only cite text chunks 鈥?image/ocr chunks are already merged into the
+	// Only cite text chunks — image/ocr chunks are already merged into the
 	// text content via reconstructEnrichedContent and the LLM doesn't see
 	// them as standalone units.
 	filtered := make([]*types.Chunk, 0, len(chunks))
@@ -238,7 +238,7 @@ func splitChunksIntoCitationBatches(chunks []*types.Chunk, runeBudget int) []chu
 		runeLen := len([]rune(c.Content))
 		// If adding this chunk would exceed the budget and the current batch
 		// isn't empty, flush first so the oversized chunk is not merged with
-		// already-queued ones. Oversized chunks still go through 鈥?they just
+		// already-queued ones. Oversized chunks still go through — they just
 		// get their own batch.
 		if len(current.chunks) > 0 && current.totalRuneLen+runeLen > runeBudget {
 			flush()
@@ -356,7 +356,7 @@ func renderChunksXML(batch chunkBatch) string {
 // classifyChunkCitations runs Pass 1..N of the chunk-cited pipeline: given a
 // set of candidate slugs (from Pass 0) and the document's chunks, it asks the
 // LLM which chunks substantively discuss each candidate. Results across
-// batches are merged into a single slug 鈫?union(chunk_id) map, and any
+// batches are merged into a single slug → union(chunk_id) map, and any
 // "new_slugs" that Pass 0 missed are collected separately.
 //
 // Each chunk batch is paired with ONLY the candidates whose name/alias occurs
@@ -409,7 +409,7 @@ func (s *wikiIngestService) classifyChunkCitations(
 	// Merge state. Using sets keyed by (slug, chunkID) to dedup across
 	// batches; order is re-imposed from chunk ChunkIndex at the end.
 	var mu sync.Mutex
-	citationSet := make(map[string]map[string]bool) // slug 鈫?set of real chunk IDs
+	citationSet := make(map[string]map[string]bool) // slug → set of real chunk IDs
 	var newSlugsAll []newSlugFromCitation
 
 	eg, ectx := errgroup.WithContext(ctx)
@@ -417,9 +417,6 @@ func (s *wikiIngestService) classifyChunkCitations(
 
 	called := 0
 	for bi := range batches {
-		if ectx.Err() != nil {
-			break
-		}
 		batch := batches[bi]
 		batchIdx := bi
 		lowerText := lowerBatchText[bi]
@@ -446,7 +443,7 @@ func (s *wikiIngestService) classifyChunkCitations(
 			// Content-addressed per-batch cache: a restart resumes the citation
 			// pass at the batches that never completed instead of re-running all
 			// of them. The batch's handle table is rebuilt identically (same
-			// chunk order 鈫?same c000鈥?handles), so a reused raw output resolves
+			// chunk order → same c000… handles), so a reused raw output resolves
 			// to the same real chunk IDs below.
 			hash := wikiStageInputHash(agent.WikiChunkCitationPrompt, params)
 			raw, cached := "", false
@@ -474,7 +471,7 @@ func (s *wikiIngestService) classifyChunkCitations(
 				cp.Save(types.WikiStageCitation, hash, []byte(raw))
 			}
 
-			// Translate handles 鈫?real chunk UUIDs; drop unknown handles.
+			// Translate handles → real chunk UUIDs; drop unknown handles.
 			mu.Lock()
 			defer mu.Unlock()
 
@@ -546,7 +543,7 @@ func (s *wikiIngestService) resolveCitedChunks(
 	tenantID uint64,
 	additions []SlugUpdate,
 ) map[string]string {
-	// Group chunk IDs by knowledge ID 鈥?chunk repo queries are scoped by
+	// Group chunk IDs by knowledge ID — chunk repo queries are scoped by
 	// tenant but not by knowledge, so we could fetch everything in one go.
 	// We batch per knowledge anyway to keep the IN(...) list bounded for
 	// large multi-knowledge reduces.
@@ -657,7 +654,7 @@ func collectCitedChunkContent(chunkIDs []string, contentByID map[string]string) 
 // mergeCitationsIntoItems backfills SourceChunks on every extractedItem from
 // the citation map, and augments the item slices with any genuinely new slugs
 // the citation pass discovered. Items whose slug is not in citations are left
-// untouched 鈥?Reduce will fall back to Description/Details for them.
+// untouched — Reduce will fall back to Description/Details for them.
 //
 // Returns the updated entity and concept slices plus a count of candidates
 // that ended with zero citations (for observability).

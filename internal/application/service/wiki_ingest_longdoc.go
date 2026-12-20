@@ -42,9 +42,9 @@ const (
 	// Summary segment hardening. A truncated/empty segment summary is first
 	// retried (the model pool rotates slots, so a later attempt may land on a
 	// model with a larger completion budget); if it still fails, the segment is
-	// halved and each half summarized recursively (shorter input 鈫?shorter
+	// halved and each half summarized recursively (shorter input → shorter
 	// output that fits a small model). Only after both are exhausted does the
-	// segment fail 鈥?the whole document then fails, and no segment's content is
+	// segment fail — the whole document then fails, and no segment's content is
 	// silently dropped.
 	wikiSummarySegmentRetries = 2 // explicit re-calls after the initial attempt
 	wikiSummarySplitDepth     = 2 // how many times a failing segment may be halved
@@ -259,7 +259,7 @@ func chooseSegmentCut(s string, maxBytes int) int {
 			continue
 		}
 		switch r {
-		case '銆?, '锛?, '锛?, '锛?:
+		case '。', '！', '？', '；':
 			return nextByte
 		case '.', '!', '?', ';':
 			if nextByte == len(s) || unicode.IsSpace(firstRuneOf(s[nextByte:])) {
@@ -441,7 +441,7 @@ func startsWithTableDataRow(s string) bool {
 // Pass 0 and legacy extraction prompts so multi-segment calls share stable text.
 func formatPreviousSlugs(oldPageSlugs map[string]bool) string {
 	if len(oldPageSlugs) == 0 {
-		return "(none 鈥?this is a new document)"
+		return "(none — this is a new document)"
 	}
 	slugs := make([]string, 0, len(oldPageSlugs))
 	for slug := range oldPageSlugs {
@@ -450,7 +450,7 @@ func formatPreviousSlugs(oldPageSlugs map[string]bool) string {
 		}
 	}
 	if len(slugs) == 0 {
-		return "(none 鈥?this is a new document)"
+		return "(none — this is a new document)"
 	}
 	sort.Strings(slugs)
 	var sb strings.Builder
@@ -705,7 +705,7 @@ func mergeSegmentedExtractions(
 		switch {
 		case hasSlug && hasIdent && slugIdx != identIdx:
 			// Transitive bridge: item's slug matches one entry and its
-			// normalized title matches another 鈥?collapse both into the earlier
+			// normalized title matches another — collapse both into the earlier
 			// index so no duplicate survives.
 			keep, drop := slugIdx, identIdx
 			if drop < keep {
@@ -790,7 +790,6 @@ func (s *wikiIngestService) generateDocumentSummary(
 	if len(segments) == 0 {
 		return "", 0, errors.New("generate summary: empty document segments")
 	}
-	budget := wikiSegmentBudget(chatModel)
 	contentInstructions := ""
 	if batchCtx != nil {
 		contentInstructions = batchCtx.ContentInstructions
@@ -816,17 +815,17 @@ func (s *wikiIngestService) generateDocumentSummary(
 	}
 
 	// Hierarchically condense intermediate summaries only when their combined
-	// size exceeds budget (ultra-long documents with many segments).
+	// size exceeds maxContentForWiki (ultra-long documents with many segments).
 	reduceRounds := 0
 	for reduceRounds < maxSummaryReduceRounds {
 		formatted := formatSummarySegments(parts)
-		if utf8.RuneCountInString(formatted) <= budget {
+		if utf8.RuneCountInString(formatted) <= maxContentForWiki {
 			break
 		}
 		// If individual parts are each > half the window so neighbors cannot
 		// pack together without pre-truncating tails, ask the model to condense
 		// those oversized parts first so tail facts survive into merge.
-		if anyPartExceedsHalfBudget(parts, budget) && reduceRounds == 0 {
+		if anyPartExceedsHalfBudget(parts, maxContentForWiki) && reduceRounds == 0 {
 			logger.Infof(ctx,
 				"wiki ingest: condensing oversized segment summaries before grouping (%d parts)",
 				len(parts))
@@ -840,7 +839,7 @@ func (s *wikiIngestService) generateDocumentSummary(
 			reduceRounds++
 			continue
 		}
-		groups := groupSummaryPartsForReduce(parts, budget)
+		groups := groupSummaryPartsForReduce(parts, maxContentForWiki)
 		if len(groups) <= 1 {
 			break
 		}
@@ -923,8 +922,7 @@ func (s *wikiIngestService) condenseOversizedSummaryParts(
 			}
 			// If a single part itself exceeds maxContentForWiki, recursively
 			// split and condense it rather than slicing off its tail.
-			budget := wikiSegmentBudget(chatModel)
-			subSegs := splitWikiContentSegments(body, budget)
+			subSegs := splitWikiContentSegments(body, maxContentForWiki)
 			if len(subSegs) > 1 {
 				subParts, err := s.summarizeDocumentSegments(
 					ectx, chatModel, subSegs, lang, slugListing, contentInstructions, cp,
@@ -932,7 +930,7 @@ func (s *wikiIngestService) condenseOversizedSummaryParts(
 				if err != nil {
 					return err
 				}
-				body = formatSummarySegmentsBounded(subParts, budget)
+				body = formatSummarySegmentsBounded(subParts, maxContentForWiki)
 			}
 			// Reuse the hardened segment routine: retry, then split smaller, so
 			// a condense call that truncates is not fatal on the first try.
@@ -954,7 +952,7 @@ func (s *wikiIngestService) condenseOversizedSummaryParts(
 }
 
 // errSummaryBudget marks a summary call that completed but returned truncated or
-// empty output. Only these 鈥?an input-size/output-budget problem 鈥?are remedied
+// empty output. Only these — an input-size/output-budget problem — are remedied
 // by retrying and then splitting the input smaller; hard provider errors are
 // surfaced as-is (the pool already retried their transient variants).
 var errSummaryBudget = errors.New("summary output incomplete")
@@ -1002,7 +1000,7 @@ func (s *wikiIngestService) generateSummaryCall(
 
 // summarizeSegmentRobust summarizes one segment, escalating before it gives up:
 //  1. retry the segment a few times (pool rotates slots);
-//  2. halve it and summarize each half (shorter input 鈫?shorter output that a
+//  2. halve it and summarize each half (shorter input → shorter output that a
 //     small-output model can still complete), recursing up to wikiSummarySplitDepth;
 //  3. only then return the error, which fails the document.
 //
@@ -1045,7 +1043,7 @@ func (s *wikiIngestService) summarizeSegmentRobust(
 	if mid <= 0 || mid >= len(content) {
 		return "", err
 	}
-	logger.Infof(ctx, "wiki ingest: summary segment %s/%s failed (%v) 鈥?splitting and summarizing halves",
+	logger.Infof(ctx, "wiki ingest: summary segment %s/%s failed (%v) — splitting and summarizing halves",
 		partIndex, totalParts, err)
 	left, errL := s.summarizeSegmentRobust(ctx, chatModel, content[:mid], lang, slugListing,
 		contentInstructions, partIndex+".1", totalParts, depth-1, cp)

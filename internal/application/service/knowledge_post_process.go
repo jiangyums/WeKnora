@@ -247,15 +247,9 @@ func (s *KnowledgePostProcessService) Handle(ctx context.Context, task *asynq.Ta
 	// must match exactly how many batch tasks we enqueue below.
 	questionBatchCount := (len(questionChunks) + questionGenChunkBatchSize - 1) / questionGenChunkBatchSize
 
-	graphBatchSize := graphExtractBatchSize()
-	graphSubtaskCount := 0
+	graphChunkCount := 0
 	if eff.GraphEnabled {
-		if graphBatchSize > 1 {
-			// One subtask per batch of graphBatchSize chunks.
-			graphSubtaskCount = (len(graphChunks) + graphBatchSize - 1) / graphBatchSize
-		} else {
-			graphSubtaskCount = len(graphChunks)
-		}
+		graphChunkCount = len(graphChunks)
 	}
 	expectedSubtasks := 0
 	if willSpawnSummary {
@@ -265,7 +259,7 @@ func (s *KnowledgePostProcessService) Handle(ctx context.Context, task *asynq.Ta
 	if willSpawnWiki {
 		expectedSubtasks++
 	}
-	expectedSubtasks += graphSubtaskCount
+	expectedSubtasks += graphChunkCount
 
 	// enteredFinalizing is set only when the processing-to-finalizing handoff
 	// actually seeded the counter. For Wiki-enabled knowledge, that handoff
@@ -462,9 +456,6 @@ func (s *KnowledgePostProcessService) Handle(ctx context.Context, task *asynq.Ta
 			len(graphChunks), len(textChunks), graphBatchSize)
 		if graphBatchSize > 1 {
 			for b := 0; b < graphSubtaskCount; b++ {
-				if stopFanOut() {
-					return nil
-				}
 				lo := b * graphBatchSize
 				hi := lo + graphBatchSize
 				if hi > len(graphChunks) {
@@ -491,10 +482,6 @@ func (s *KnowledgePostProcessService) Handle(ctx context.Context, task *asynq.Ta
 				}
 			}
 		}
-	}
-
-	if stopFanOut() {
-		return nil
 	}
 
 	// 6. Schedule the Wiki trigger. The durable per-knowledge op already owns
@@ -533,7 +520,7 @@ func (s *KnowledgePostProcessService) Handle(ctx context.Context, task *asynq.Ta
 	// "finalizing". The bound is per-call (matches the helper) so a wedged
 	// connection can't pin the goroutine for the whole serial loop.
 	if enteredFinalizing {
-		plannedOwned := questionBatchCount + graphSubtaskCount
+		plannedOwned := questionBatchCount + graphChunkCount
 		if willSpawnSummary {
 			plannedOwned++
 		}

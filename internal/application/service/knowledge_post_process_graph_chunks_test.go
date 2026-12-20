@@ -22,10 +22,10 @@ func TestChunkHasExtractableText(t *testing.T) {
 		{"whitespace only", "  \n\t ", false},
 		{"single image link", "![page_1.jpg](resource://abc)", false},
 		{"several image links with newlines", "![p1](resource://a)\n\n![p2](resource://b)\n", false},
-		{"prose", "绗?绔?绶忓墖", true},
+		{"prose", "第1章 総則", true},
 		{"prose around an image link", "See figure: ![fig](resource://x) below.", true},
 		{"image link followed by OCR text", "![page_1.jpg](resource://abc)\nSection 2: Definitions", true},
-		{"title containing right paren", `![a](images/a.png "闃舵 1) 缁撴灉")`, false},
+		{"title containing right paren", `![a](images/a.png "阶段 1) 结果")`, false},
 		{"path with balanced parens", `![a](images/a_(1).png "title")`, false},
 		{"empty image wrapper", `<image url="x"><image_original>![a](x)</image_original></image>`, false},
 		{"wrapper with OCR body", `<image url="images/p1.png">
@@ -46,7 +46,7 @@ func TestChunkHasExtractableText(t *testing.T) {
 func TestSelectGraphChunks(t *testing.T) {
 	chunks := []*types.Chunk{
 		{ID: "text-link", ChunkType: types.ChunkTypeText, Content: "![page_1.jpg](resource://abc)"},
-		{ID: "ocr-scanned", ChunkType: types.ChunkTypeImageOCR, ParentChunkID: "text-link", Content: "绗?绔?绶忓墖"},
+		{ID: "ocr-scanned", ChunkType: types.ChunkTypeImageOCR, ParentChunkID: "text-link", Content: "第1章 総則"},
 		{
 			ID: "cap-scanned", ChunkType: types.ChunkTypeImageCaption,
 			ParentChunkID: "text-link", Content: "a scanned page of printed text",
@@ -55,7 +55,7 @@ func TestSelectGraphChunks(t *testing.T) {
 		{ID: "ocr-figure", ChunkType: types.ChunkTypeImageOCR, ParentChunkID: "text-prose", Content: "ACME logo"},
 		{
 			ID: "text-title-paren", ChunkType: types.ChunkTypeText,
-			Content: `![a](images/a.png "闃舵 1) 缁撴灉")`,
+			Content: `![a](images/a.png "阶段 1) 结果")`,
 		},
 		{ID: "ocr-orphan", ChunkType: types.ChunkTypeImageOCR, Content: "standalone OCR"},
 	}
@@ -80,7 +80,7 @@ func TestWikiIngestKeepsScannedPageOCR(t *testing.T) {
 		{
 			ID: "ocr-scanned", ChunkType: types.ChunkTypeImageOCR, IsEnabled: true,
 			ParentChunkID: "text-link", ChunkIndex: 0, SourceLocators: page(1),
-			Content: "绗?绔?绶忓墖 鏈爣鍑嗚瀹氫簡鎵弿浠舵鏂囥€?,
+			Content: "第1章 総則 本标准规定了扫描件正文。",
 		},
 		{
 			ID: "cap-scanned", ChunkType: types.ChunkTypeImageCaption, IsEnabled: true,
@@ -97,11 +97,11 @@ func TestWikiIngestKeepsScannedPageOCR(t *testing.T) {
 		{
 			ID: "ocr-page2", ChunkType: types.ChunkTypeImageOCR, IsEnabled: true,
 			ParentChunkID: "text-link", ChunkIndex: 0, SourceLocators: page(2),
-			Content: "绗簩鑺?鎵弿椤靛簲褰撴帓鍦ㄧ涓€绔犱箣鍚庛€?,
+			Content: "第二节 扫描页应当排在第一章之后。",
 		},
 		{
 			ID: "ocr-off", ChunkType: types.ChunkTypeImageOCR, IsEnabled: false,
-			ParentChunkID: "text-link", Content: "杩欐潯璇嗗埆缁撴灉宸茬粡鍋滅敤銆?,
+			ParentChunkID: "text-link", Content: "这条识别结果已经停用。",
 		},
 	}
 
@@ -109,13 +109,13 @@ func TestWikiIngestKeepsScannedPageOCR(t *testing.T) {
 		reconstructEnrichedContent(context.Background(), nil, 1, chunks[:3]),
 		chunks[:3],
 	)
-	if !strings.Contains(scanned, "绗?绔?绶忓墖") || strings.Contains(scanned, "a scanned page") {
+	if !strings.Contains(scanned, "第1章 総則") || strings.Contains(scanned, "a scanned page") {
 		t.Fatalf("scanned wiki content = %q", scanned)
 	}
 	if !hasSufficientTextContent(scanned) {
 		t.Fatal("scanned OCR should be enough text for wiki extraction")
 	}
-	if strings.Count(scanned, "绗?绔?绶忓墖") != 1 {
+	if strings.Count(scanned, "第1章 総則") != 1 {
 		t.Fatalf("OCR was repeated: %q", scanned)
 	}
 
@@ -128,15 +128,15 @@ func TestWikiIngestKeepsScannedPageOCR(t *testing.T) {
 		reconstructEnrichedContent(context.Background(), nil, 1, []*types.Chunk{chunks[0], chunks[3]}),
 		chunks,
 	)
-	if !strings.Contains(mixed, "Contract between Alice and Bob.") || !strings.Contains(mixed, "绗?绔?绶忓墖") {
+	if !strings.Contains(mixed, "Contract between Alice and Bob.") || !strings.Contains(mixed, "第1章 総則") {
 		t.Fatalf("mixed document dropped scanned OCR: %q", mixed)
 	}
-	chapter := strings.Index(mixed, "绗?绔?绶忓墖")
-	section := strings.Index(mixed, "绗簩鑺?)
+	chapter := strings.Index(mixed, "第1章 総則")
+	section := strings.Index(mixed, "第二节")
 	if chapter < 0 || section < chapter {
 		t.Fatalf("scanned pages are out of order: %q", mixed)
 	}
-	if strings.Contains(mixed, "ACME logo") || strings.Contains(mixed, "宸茬粡鍋滅敤") {
+	if strings.Contains(mixed, "ACME logo") || strings.Contains(mixed, "已经停用") {
 		t.Fatalf("figure or disabled OCR was appended: %q", mixed)
 	}
 
@@ -147,7 +147,7 @@ func TestWikiIngestKeepsScannedPageOCR(t *testing.T) {
 		},
 		{
 			ID: "ocr-scanned", ChunkType: types.ChunkTypeImageOCR, IsEnabled: true,
-			ParentChunkID: "text-link", Content: "绗?绔?绶忓墖 鏈爣鍑嗚瀹氫簡鎵弿浠舵鏂囥€?,
+			ParentChunkID: "text-link", Content: "第1章 総則 本标准规定了扫描件正文。",
 		},
 	}
 	if got := appendScannedPageText("", disabledParent); got != "" {
@@ -164,8 +164,8 @@ func TestWikiIngestKeepsScannedPageOCR(t *testing.T) {
 			prose = c
 		}
 	}
-	if parent == nil || !strings.Contains(parent.Content, "绗?绔?绶忓墖") ||
-		!strings.Contains(parent.Content, "绗簩鑺?) {
+	if parent == nil || !strings.Contains(parent.Content, "第1章 総則") ||
+		!strings.Contains(parent.Content, "第二节") {
 		t.Fatalf("citation parent = %#v", parent)
 	}
 	if prose == nil || strings.Contains(prose.Content, "ACME logo") {
@@ -213,7 +213,7 @@ func TestKnowledgePostProcessGraphEnqueueSelection(t *testing.T) {
 		}},
 		chunkRepo: &wikiEnqueueFailureChunkRepo{chunks: []*types.Chunk{
 			bind("text-link", "", "![page_1.jpg](resource://abc)", types.ChunkTypeText),
-			bind("ocr-scanned", "text-link", "绗?绔?绶忓墖", types.ChunkTypeImageOCR),
+			bind("ocr-scanned", "text-link", "第1章 総則", types.ChunkTypeImageOCR),
 			bind("cap-scanned", "text-link", "a scanned page", types.ChunkTypeImageCaption),
 			bind("text-prose", "", "Contract between Alice and Bob.", types.ChunkTypeText),
 			bind("ocr-figure", "text-prose", "ACME logo", types.ChunkTypeImageOCR),

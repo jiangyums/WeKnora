@@ -18,7 +18,6 @@ import (
 
 	"github.com/Tencent/WeKnora/internal/agent"
 	apprepo "github.com/Tencent/WeKnora/internal/application/repository"
-	"github.com/Tencent/WeKnora/internal/common"
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/models/chat"
 	"github.com/Tencent/WeKnora/internal/searchutil"
@@ -55,10 +54,10 @@ const (
 	// reduce locks (withSlugLock). Lite mode still serializes per KB via the
 	// in-process liteLocks map.
 	//
-	// wikiClaimStaleAfter is the minimum time a claimed-but-undrained row
+	// wikiClaimStaleAfter is how long a claimed-but-undrained ingest row
 	// waits before another worker may re-claim it. It MUST exceed the asynq
-	// task timeout (see wikiClaimLifetime) so a still-running batch's rows are
-	// never stolen mid-flight 鈥?only genuinely crashed/abandoned claims are
+	// task Timeout for wiki:ingest (60m) so a still-running batch's rows are
+	// never stolen mid-flight — only genuinely crashed/abandoned claims are
 	// recovered. This preserves the pre-claim crash behaviour where a dead
 	// batch's undeleted rows were simply re-peeked by the next trigger.
 	wikiClaimStaleAfter = 90 * time.Minute
@@ -133,7 +132,7 @@ return 0
 	// owns it. An unconditional DEL is unsafe here: if the holder overran its
 	// TTL (or its renewal failed), the key now belongs to a DIFFERENT batch,
 	// and deleting it would hand the page to a third writer while the second
-	// is mid-write 鈥?reintroducing exactly the lost-update race the lock
+	// is mid-write — reintroducing exactly the lost-update race the lock
 	// exists to prevent. KEYS[1]=lock key; ARGV[1]=owner token.
 	wikiSlugLockReleaseScript = `
 if redis.call('GET', KEYS[1]) == ARGV[1] then
@@ -179,8 +178,8 @@ return 0
 	// wikiRateLimitBackoff is the (much longer) follow-up delay used when a
 	// batch's failures were caused by upstream rate limiting (HTTP 429 /
 	// quota). Retrying a rate-limited document at the normal 5s cadence just
-	// throws more requests at an already-saturated rpm budget 鈥?every retry
-	// re-issues extract + classify + summary calls for the doc 鈥?which keeps
+	// throws more requests at an already-saturated rpm budget — every retry
+	// re-issues extract + classify + summary calls for the doc — which keeps
 	// the limiter tripped and drags the whole KB's ingest out. Backing off
 	// gives the per-minute window time to reset before we try again.
 	wikiRateLimitBackoff = 60 * time.Second
@@ -192,7 +191,7 @@ return 0
 
 	// wikiMaxFailRetries is the maximum number of times a single document op
 	// may be re-attempted via requeueFailedOps before it is permanently
-	// archived to task_dead_letters. 5 retries 鈮?five full batch cycles
+	// archived to task_dead_letters. 5 retries ≈ five full batch cycles
 	// (each with a ~30 s delay), giving transient LLM errors a fair chance
 	// to recover without letting a persistently-broken doc clog the queue
 	// indefinitely.
@@ -234,7 +233,7 @@ return 0
 	// routed through generateWithTemplate. Combined wiki extraction emits a
 	// single large JSON document (entities + concepts + details). When
 	// MaxTokens is left at 0, OpenAI-compatible clients omit max_tokens and
-	// providers such as DeepSeek apply a default of 8192 鈥?long extracts are
+	// providers such as DeepSeek apply a default of 8192 — long extracts are
 	// truncated mid-JSON with finish_reason=length, and parse fails with
 	// "unexpected end of JSON input" (EXTRACT_FAILED). Raising the budget to
 	// 32768 matches verified complete outputs for large Chinese policy docs;
@@ -249,7 +248,7 @@ return 0
 	// forward progress; 3 rounds cover a 32768-token budget being clamped to
 	// roughly a quarter by a provider or by a nearly-full context window.
 	//
-	// This is deliberately NOT the general strategy for every wiki call 鈥?see
+	// This is deliberately NOT the general strategy for every wiki call — see
 	// the agent loop's reasoning in internal/agent/observe.go: a continuation
 	// nudge only helps when the caller can tell the model "you were cut off,
 	// keep going", which for a JSON extraction is already covered by the
@@ -261,7 +260,7 @@ return 0
 	wikiPageModifyContinuationDone = "(complete)"
 
 	// wikiLLMBackoffBase is the base delay for the exponential backoff
-	// between retry attempts. The nth retry waits base << (n-1) 鈥?so with
+	// between retry attempts. The nth retry waits base << (n-1) — so with
 	// a 2s base we wait 2s, 4s, 8s between attempts.
 	wikiLLMBackoffBase = 2 * time.Second
 
@@ -286,7 +285,7 @@ return 0
 	// The KB-global convergence steps (index-intro rebuild, dead-link
 	// cleanup, cross-link injection) used to run at the tail of EVERY
 	// 5-doc ingest batch. On a bulk import that meant O(docs/batchSize)
-	// index rebuilds 鈥?each an LLM call plus an index-page write. They are
+	// index rebuilds — each an LLM call plus an index-page write. They are
 	// now deferred to a debounced per-KB wiki:finalize task: each ingest
 	// batch records what changed into a separate lane of task_pending_ops
 	// (task_type=wiki:finalize) and schedules a coalesced trigger, so a
@@ -455,7 +454,8 @@ type wikiIngestService struct {
 	task          interfaces.TaskEnqueuer
 	audit         interfaces.AuditLogService
 	pendingRepo   interfaces.TaskPendingOpsRepository
-	// progressRepo 灏嗘湰杞鍙栦笌涓嶅彲鍙樿鍒掋€侀€愰〉鍥炴墽鍏宠仈锛涙棫鐨勯槦鍒楁浛韬彲涓嶅疄鐜般€?	progressRepo   interfaces.WikiIngestProgressRepository
+	// progressRepo 将本轮领取与不可变计划、逐页回执关联；旧的队列替身可不实现。
+	progressRepo   interfaces.WikiIngestProgressRepository
 	deadLetterRepo interfaces.TaskDeadLetterRepository
 	redisClient    *redis.Client // nil in Lite mode (no Redis)
 	// spanTracker lets per-document map work surface as a
@@ -531,12 +531,12 @@ func (s *wikiIngestService) tracker() SpanTracker {
 // beginWikiSubspan opens a postprocess.wiki subspan for this document
 // under the knowledge's most recent attempt. Returns nil when there is
 // no parse attempt to attach to (e.g. a wiki ingest fired from a manual
-// reparse path that never went through the tracker) 鈥?callers must
+// reparse path that never went through the tracker) — callers must
 // pair every begin with a tolerant end / fail / skip below.
 //
 // Lookups are by `LatestAttempt(knowledgeID)` because the asynq task
 // payload (WikiIngestPayload) is KB-scoped and carries no per-doc
-// attempt 鈥?see the type's comment for the batch architecture.
+// attempt — see the type's comment for the batch architecture.
 func (s *wikiIngestService) beginWikiSubspan(ctx context.Context, knowledgeID string, input types.JSONMap) *Span {
 	if knowledgeID == "" {
 		return nil
@@ -566,7 +566,8 @@ func (s *wikiIngestService) beginWikiSubspan(ctx context.Context, knowledgeID st
 // 30s window all coalesce: the first one to acquire the per-KB active
 // lock drains the batch; subsequent ones see an empty queue and exit.
 //
-// Lite mode (no Redis) still works as long as Postgres is reachable 鈥?// the queue lives in PG, only the active-batch lock is Redis-only and
+// Lite mode (no Redis) still works as long as Postgres is reachable —
+// the queue lives in PG, only the active-batch lock is Redis-only and
 // has a process-local fallback (liteLocks) inside the worker.
 func enqueueWikiPendingOp(
 	ctx context.Context,
@@ -596,7 +597,7 @@ func EnqueueWikiIngest(
 	// Persist the pending op. A re-ingest of the same knowledge id while
 	// a previous op is still queued simply appends another row; the
 	// peekPendingList consumer collapses by dedup_key (== knowledge_id),
-	// keeping the LATEST op for each knowledge 鈥?matching the legacy
+	// keeping the LATEST op for each knowledge — matching the legacy
 	// "RPush + reverse-dedupe" semantics.
 	if err != nil {
 		logger.Warnf(ctx, "wiki ingest: failed to marshal pending op for %s: %v", knowledgeID, err)
@@ -705,11 +706,11 @@ func enqueueWikiIngestTrigger(
 }
 
 // EnqueueWikiRetract queues a wiki retraction op (a delete cleanup).
-// Identical persistence model as EnqueueWikiIngest 鈥?the op rides in
+// Identical persistence model as EnqueueWikiIngest — the op rides in
 // task_pending_ops and an asynq trigger fires shortly after to
 // process the batch. Retracts use a slightly shorter ProcessIn delay
 // because there is no "user upload arriving in waves" pattern to
-// debounce against 鈥?a deletion fires once and we want the cleanup
+// debounce against — a deletion fires once and we want the cleanup
 // to land promptly.
 func EnqueueWikiRetract(ctx context.Context, task interfaces.TaskEnqueuer,
 	pendingRepo interfaces.TaskPendingOpsRepository, payload WikiRetractPayload,
@@ -838,7 +839,7 @@ func (s *wikiIngestService) tenantIsDeleted(ctx context.Context, tenantID uint64
 func (s *wikiIngestService) releaseIngestForUnavailableWiki(ctx context.Context, kbID, reason string) error {
 	cleanupCtx, cancel := wikiIngestCleanupContext(ctx)
 	defer cancel()
-	staleBefore := time.Now().Add(-wikiClaimLifetime())
+	staleBefore := time.Now().Add(-wikiClaimStaleAfter)
 	var knowledgeIDs []string
 	var err error
 	if s.progressRepo != nil {
@@ -893,7 +894,9 @@ func (s *wikiIngestService) enqueueFinalize(
 	return 0, nil
 }
 
-// enqueueFinalizeRows 鍙寔涔呬氦鎺ユ暣鐞嗗伐浣滐紱閫愭枃妗ｇ粨绠楁椂涓嶆彁鍓嶅惎鍔ㄥ叏灞€鏁寸悊锛?// 閬垮厤鍏朵粬鏂囨。浠嶅湪鐢熸垚椤甸潰鏃舵竻鐞嗗畠浠殑閾炬帴銆傝Е鍙戝櫒鐢辨壒娆￠€€鍑鸿矾寰勭粺涓€鍙戦€併€?func (s *wikiIngestService) enqueueFinalizeRows(
+// enqueueFinalizeRows 只持久交接整理工作；逐文档结算时不提前启动全局整理，
+// 避免其他文档仍在生成页面时清理它们的链接。触发器由批次退出路径统一发送。
+func (s *wikiIngestService) enqueueFinalizeRows(
 	ctx context.Context,
 	payload WikiIngestPayload,
 	affectedSlugs []string,
@@ -994,7 +997,9 @@ func uniqueWikiFolderIDs(values []string) []string {
 	return out
 }
 
-// scheduleFinalize 鍚堝苟鐭ヨ瘑搴撶骇鏀跺熬浠诲姟锛汱ite 妯″紡涔熷湪寤惰繜鍜岃繍琛屾湡闂翠繚鐣欑ǔ瀹氫换鍔?ID銆?// 宸叉湁浠诲姟瑙嗕负鎴愬姛鍚堝苟锛屽叾浠栧叆闃熼敊璇氦缁欐寔涔呭寲鎭㈠璺緞澶勭悊銆?func (s *wikiIngestService) scheduleFinalize(ctx context.Context, payload WikiIngestPayload) error {
+// scheduleFinalize 合并知识库级收尾任务；Lite 模式也在延迟和运行期间保留稳定任务 ID。
+// 已有任务视为成功合并，其他入队错误交给持久化恢复路径处理。
+func (s *wikiIngestService) scheduleFinalize(ctx context.Context, payload WikiIngestPayload) error {
 	langfuse.InjectTracing(ctx, &payload)
 	b, _ := json.Marshal(payload)
 	t := asynq.NewTask(types.TypeWikiFinalize, b,
@@ -1006,7 +1011,7 @@ func uniqueWikiFolderIDs(values []string) []string {
 	)
 	if _, err := s.task.Enqueue(t); err != nil {
 		if errors.Is(err, asynq.ErrTaskIDConflict) || errors.Is(err, asynq.ErrDuplicateTask) {
-			return nil // a finalize is already scheduled/running for this KB 鈥?coalesced
+			return nil // a finalize is already scheduled/running for this KB — coalesced
 		}
 		logger.Warnf(ctx, "wiki finalize: schedule trigger failed: %v", err)
 		return err
@@ -1040,7 +1045,7 @@ func (s *wikiIngestService) scheduleFinalizeRetry(ctx context.Context, payload W
 //
 // peekedIDs returns the DB ids of every row included in the peek
 // (NOT just the ones that survived dedup) so trimPendingList can
-// delete them all in one statement at the end of the batch 鈥?this
+// delete them all in one statement at the end of the batch — this
 // matches the legacy "LTrim peekedCount entries" semantics, where
 // duplicates collapsed by the consumer were also drained from the
 // list once their canonical sibling had been processed.
@@ -1065,8 +1070,8 @@ func (s *wikiIngestService) peekPendingList(ctx context.Context, kbID string, li
 
 // claimPendingList is the standard-mode (Redis) counterpart of
 // peekPendingList: it atomically CLAIMS up to `limit` ops (marks
-// claimed_at) so concurrent batches for the same KB 鈥?allowed since Phase 3
-// removed the exclusive per-KB lock 鈥?pull DISJOINT documents instead of
+// claimed_at) so concurrent batches for the same KB — allowed since Phase 3
+// removed the exclusive per-KB lock — pull DISJOINT documents instead of
 // double-processing. Stale claims (older than wikiClaimStaleAfter, i.e. from
 // a crashed worker) are recovered. Dedup / peekedIDs semantics match
 // peekPendingList; the returned peekedIDs are the claimed rows that the
@@ -1079,7 +1084,7 @@ func (s *wikiIngestService) claimPendingList(ctx context.Context, kbID string, l
 		limit = wikiMaxDocsPerBatch
 	}
 	rows, err := s.pendingRepo.ClaimBatch(ctx, wikiTaskType, wikiTaskScope, kbID, limit,
-		time.Now().Add(-wikiClaimLifetime()))
+		time.Now().Add(-wikiClaimStaleAfter))
 	if err != nil {
 		// A claim failure is transient (DB blip). Propagate it so the batch
 		// returns an error and asynq retries, instead of acking the trigger
@@ -1101,13 +1106,7 @@ func (s *wikiIngestService) withSlugLock(
 	key := wikiSlugLockPrefix + kbID + ":" + slug
 	// A unique owner token lets renewal and release act only on OUR lock.
 	token := uuid.NewString()
-	wait := wikiSlugLockWait
-	if end, ok := ctx.Deadline(); ok {
-		// A busy lock is a deferral. Do not exhaust a short delivery just
-		// waiting for it and charge a model failure to every contributor.
-		wait = min(wait, time.Until(end)/2)
-	}
-	deadline := time.Now().Add(wait)
+	deadline := time.Now().Add(wikiSlugLockWait)
 	for {
 		ok, rerr := s.redisClient.SetNX(ctx, key, token, wikiSlugLockTTL).Result()
 		if rerr != nil {
@@ -1116,13 +1115,13 @@ func (s *wikiIngestService) withSlugLock(
 		if ok {
 			break
 		}
-		if time.Until(deadline) <= 0 {
+		if time.Now().After(deadline) {
 			return false, nil
 		}
 		select {
 		case <-ctx.Done():
 			return false, ctx.Err()
-		case <-time.After(min(wikiSlugLockPoll, time.Until(deadline))):
+		case <-time.After(wikiSlugLockPoll):
 		}
 	}
 
@@ -1181,7 +1180,7 @@ return 1
 `
 
 // reserveInflightSlot claims one of KB's concurrent-batch slots (Phase 4,
-// standard/Redis mode). Returns (release, true) when granted 鈥?release() MUST
+// standard/Redis mode). Returns (release, true) when granted — release() MUST
 // run when the batch finishes; (nil, false) when the KB is already at
 // maxInflight, so the caller should reschedule and bail. A background renew
 // keeps the slot alive for the batch's duration and removes it when the task
@@ -1220,19 +1219,15 @@ func (s *wikiIngestService) reserveInflightSlot(ctx context.Context, kbID string
 		ticker := time.NewTicker(wikiInflightRenew)
 		defer ticker.Stop()
 		defer close(renewDone)
-		defer func() {
-			cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-			defer stop()
-			s.redisClient.ZRem(cleanup, key, token)
-		}()
+		defer s.redisClient.ZRem(context.Background(), key, token)
 		for {
 			select {
 			case <-renewCtx.Done():
 				return
 			case <-ticker.C:
 				exp := float64(time.Now().Add(wikiInflightTTL).UnixMilli())
-				s.redisClient.ZAdd(renewCtx, key, redis.Z{Score: exp, Member: token})
-				s.redisClient.PExpire(renewCtx, key, wikiInflightTTL)
+				s.redisClient.ZAdd(context.Background(), key, redis.Z{Score: exp, Member: token})
+				s.redisClient.PExpire(context.Background(), key, wikiInflightTTL)
 			}
 		}
 	}()
@@ -1288,7 +1283,7 @@ func (s *wikiIngestService) scheduleCappedRetry(ctx context.Context, payload Wik
 	)
 	if _, err := s.task.Enqueue(t); err != nil {
 		if errors.Is(err, asynq.ErrTaskIDConflict) || errors.Is(err, asynq.ErrDuplicateTask) {
-			return // a capped retry is already pending for this KB 鈥?coalesced
+			return // a capped retry is already pending for this KB — coalesced
 		}
 		logger.Warnf(ctx, "wiki ingest: capped-retry enqueue failed: %v", err)
 	}
@@ -1299,7 +1294,7 @@ func (s *wikiIngestService) scheduleCappedRetry(ctx context.Context, payload Wik
 // row is held by a FRESH claim). Normally a running batch drains those rows and
 // chains its own fast follow-up on completion; this net exists only for the
 // case where the claim holder CRASHED, leaving claimed_at stamped so no worker
-// can re-claim until wikiClaimStaleAfter elapses 鈥?and where nothing else would
+// can re-claim until wikiClaimStaleAfter elapses — and where nothing else would
 // ever re-trigger the KB afterwards.
 //
 // The delay is set past the stale threshold so that when the net fires the
@@ -1321,12 +1316,6 @@ func (s *wikiIngestService) scheduleStaleClaimRecheck(ctx context.Context, paylo
 
 	langfuse.InjectTracing(ctx, &payload)
 	b, _ := json.Marshal(payload)
-	id := "wiki-ingest-recheck-" + payload.KnowledgeBaseID
-	if current, _ := asynq.GetTaskID(ctx); current == id {
-		// The active probe owns its task ID until ACK. A newer claim can
-		// still be fresh when this probe runs, and must get a successor.
-		id = "wiki-ingest-next-recheck-" + payload.KnowledgeBaseID
-	}
 	t := asynq.NewTask(types.TypeWikiIngest, b,
 		asynq.Queue(types.QueueWiki),
 		asynq.MaxRetry(wikiIngestMaxRetry),
@@ -1336,7 +1325,7 @@ func (s *wikiIngestService) scheduleStaleClaimRecheck(ctx context.Context, paylo
 	)
 	if _, err := s.task.Enqueue(t); err != nil {
 		if errors.Is(err, asynq.ErrTaskIDConflict) || errors.Is(err, asynq.ErrDuplicateTask) {
-			return true // a recheck is already armed for this KB 鈥?coalesced
+			return true // a recheck is already armed for this KB — coalesced
 		}
 		logger.Warnf(ctx, "wiki ingest: stale-claim recheck enqueue failed: %v", err)
 		return false
@@ -1379,15 +1368,15 @@ func (s *wikiIngestService) decodePendingRows(ctx context.Context, rows []*types
 
 	// Deduplicate by KnowledgeID, keeping only the *last* operation for
 	// each document. Optimizes out redundant sequences (e.g., upload
-	// then immediate delete: [ingest, retract] 鈫?[retract]). The
-	// non-canonical rows still get drained at trim time 鈥?their dbIDs
+	// then immediate delete: [ingest, retract] → [retract]). The
+	// non-canonical rows still get drained at trim time — their dbIDs
 	// are in peekedIDs.
 	seen := make(map[string]bool)
 	reversedUnique := make([]WikiPendingOp, 0, len(all))
 	for i := len(all) - 1; i >= 0; i-- {
 		op := all[i]
 		if op.KnowledgeID == "" {
-			// No dedup key 鈥?keep verbatim (rare; edge case for
+			// No dedup key — keep verbatim (rare; edge case for
 			// future ops without a knowledge anchor).
 			reversedUnique = append(reversedUnique, op)
 			continue
@@ -1424,7 +1413,7 @@ func (s *wikiIngestService) trimPendingList(ctx context.Context, ids []int64) er
 // counter once its wiki op reaches a terminal state (mapped successfully
 // or dead-lettered). The matching +1 is seeded by
 // KnowledgePostProcess.SetFinalizing when willSpawnWiki is true. Callers
-// must only invoke this for ingest ops 鈥?retract ops are for deleted
+// must only invoke this for ingest ops — retract ops are for deleted
 // knowledge that has no counter to drain.
 //
 // Safe to call on a row that is already completed or whose counter is
@@ -1467,7 +1456,7 @@ func (s *wikiIngestService) requeueFailedOps(ctx context.Context, payload WikiIn
 	var settleErrs []error
 	for _, op := range ops {
 		if op.dbID == 0 {
-			// Op was never persisted (synthetic / test) 鈥?nothing to
+			// Op was never persisted (synthetic / test) — nothing to
 			// retry against.
 			continue
 		}
@@ -1494,7 +1483,7 @@ func (s *wikiIngestService) requeueFailedOps(ctx context.Context, payload WikiIn
 			continue
 		}
 
-		// Exhausted in-batch retries 鈥?archive and remove. This is the
+		// Exhausted in-batch retries — archive and remove. This is the
 		// terminal failure point for the op, so release its slot in the
 		// knowledge's finalizing counter (ingest ops only; retracts are
 		// for deleted knowledge that has no counter to drain). The
@@ -1550,7 +1539,7 @@ type docIngestResult struct {
 	// WikiSpan is the postprocess.wiki subspan opened at the start of
 	// mapOneDocument. ProcessWikiIngest holds it open across the reduce
 	// + cleanup phases and closes it once this doc's pages have all
-	// been materialised 鈥?see the EndSpan call near the end of
+	// been materialised — see the EndSpan call near the end of
 	// ProcessWikiIngest. nil when no parent attempt was found, in which
 	// case the tracker helpers are all no-ops anyway.
 	WikiSpan *Span
@@ -1562,7 +1551,7 @@ type docIngestResult struct {
 // pre-built SlugTitleMap / SummaryContentByKnowledgeID lookup tables.
 // At 4w-document scale that meant the very first thing every batch
 // did was load 100K+ wiki_pages rows (content TEXT included) into Go
-// memory 鈥?and then walk them several more times for cleanDeadLinks /
+// memory — and then walk them several more times for cleanDeadLinks /
 // injectCrossLinks / getExistingPageSlugsForKnowledge.
 //
 // We now lazy-load via fetchers backed by lightweight projections
@@ -1592,7 +1581,7 @@ type WikiBatchContext struct {
 	// ExtractionGranularity drives Pass 0 (candidate slug extraction)
 	// aggressiveness. Resolved once per batch from the KnowledgeBase's
 	// WikiConfig so every doc in the batch sees the same scope rules.
-	// Already Normalize()'d 鈥?consumers can assume it is one of the
+	// Already Normalize()'d — consumers can assume it is one of the
 	// three valid values.
 	ExtractionGranularity types.WikiExtractionGranularity
 
@@ -1623,7 +1612,8 @@ type WikiBatchContext struct {
 	// reservations. Map workers in one batch run concurrently even though Lite
 	// serializes batches, so they still need to converge before Reduce groups
 	// updates by slug. The map is batch-scoped and disappears with the batch.
-	// frozenIdentityClaims 鍦?Map 鍚姩鍓嶅浐瀹氾紝鍙渚涘悓鎵规柊鏂囨。娌跨敤鎸佷箙璁″垝銆?	frozenIdentityClaims map[string]string
+	// frozenIdentityClaims 在 Map 启动前固定，只读供同批新文档沿用持久计划。
+	frozenIdentityClaims map[string]string
 	identityClaims       sync.Map
 
 	// identityPages memoizes exact title lookups for this batch so concurrent
@@ -1632,10 +1622,15 @@ type WikiBatchContext struct {
 	// for confirmed misses.
 	identityPages sync.Map
 
-	// stageCheckpoints 鎸佹湁姣忎釜 pending op 鐨勫唴瀹瑰鍧€ Map 缂撳瓨锛圥ass 0 娈佃惤銆?	// 寮曠敤鎵规锛夈€傚湪 Map 鍚姩鍓嶄竴娆℃€у缓濂斤紝涔嬪悗骞跺彂 Map 鍙锛屾棤闇€鍔犻攣銆?	// 娌℃湁鎸佷箙棰嗗彇锛圠ite/鏃ц矾寰?鍗曟祴锛夋椂涓?nil锛岀紦瀛樿嚜鐒剁鐢ㄣ€?	stageCheckpoints map[int64]*wikiStageCheckpoint
+	// stageCheckpoints 持有每个 pending op 的内容寻址 Map 缓存（Pass 0 段落、
+	// 引用批次）。在 Map 启动前一次性建好，之后并发 Map 只读，无需加锁。
+	// 没有持久领取（Lite/旧路径/单测）时为 nil，缓存自然禁用。
+	stageCheckpoints map[int64]*wikiStageCheckpoint
 }
 
-// StageCheckpoint 杩斿洖鏌愪釜 pending op 鐨?Map 闃舵缂撳瓨鍙ユ焺锛涙湭鍚敤鏃惰繑鍥?nil锛?// 璋冪敤鏂规棤闇€鍒ょ┖鍗冲彲鍛戒腑"鏃犵紦瀛?璇箟銆?func (b *WikiBatchContext) StageCheckpoint(pendingOpID int64) *wikiStageCheckpoint {
+// StageCheckpoint 返回某个 pending op 的 Map 阶段缓存句柄；未启用时返回 nil，
+// 调用方无需判空即可命中"无缓存"语义。
+func (b *WikiBatchContext) StageCheckpoint(pendingOpID int64) *wikiStageCheckpoint {
 	if b == nil {
 		return nil
 	}
@@ -1687,7 +1682,7 @@ type SlugUpdate struct {
 	SummaryLine       string // For summary
 	RetractDocContent string // For retract / retractStale
 	// SourceChunks lists the chunk IDs (within KnowledgeID) that substantively
-	// support this update. Mirrors Item.SourceChunks for convenience 鈥?the
+	// support this update. Mirrors Item.SourceChunks for convenience — the
 	// Reduce phase reads from here to avoid an extra field hop.
 	SourceChunks []string
 	// DocSummary is the document-level summary body produced by
@@ -1740,7 +1735,7 @@ func previewStringSlice(items []string, limit int) string {
 // `limit` extracted entities or concepts so the trace viewer's
 // postprocess.wiki.extract span shows actual names/slugs/descriptions
 // instead of bare counts. Each item is trimmed to a small fixed
-// budget 鈥?these end up serialised into the spans table's JSONB
+// budget — these end up serialised into the spans table's JSONB
 // output column, so the cumulative size matters more than per-item
 // fidelity.
 func previewExtractedItems(items []extractedItem, limit int) []map[string]string {
@@ -1764,7 +1759,8 @@ func previewExtractedItems(items []extractedItem, limit int) []map[string]string
 
 // topCitedSlugs returns the top `limit` slugs by chunk-citation count.
 // Used by postprocess.wiki.classify so the trace surfaces which
-// candidate slugs the citation pass attached the most chunks to 鈥?// useful when triaging "this LLM run extracted weird things" without
+// candidate slugs the citation pass attached the most chunks to —
+// useful when triaging "this LLM run extracted weird things" without
 // having to open and diff full chunk lists.
 func topCitedSlugs(citations map[string][]string, limit int) []map[string]any {
 	if len(citations) == 0 {
@@ -1836,14 +1832,14 @@ var wikiLinkRE = regexp.MustCompile(`\[\[([^\[\]\|\s]+)(?:\|([^\]]+))?\]\]`)
 // for every extracted slug it knows about, but slug extraction happens
 // during map (parallel with summary generation) and the actual page
 // creation happens later in reduce. When reduce's WikiPageModifyUserPrompt
-// fails on an entity/concept slug the page never gets written 鈥?and
+// fails on an entity/concept slug the page never gets written — and
 // the already-persisted summary is left holding a `[[entity/foo|name]]`
 // link that 404s.
 //
 // We pass the batch's affected-slug set + the SlugTitleMany fetcher
 // to the resolver so that LLM-mangled slugs (e.g. extra pinyin hyphens
 // in "shang-hai-tower" vs "shanghai-tower") are healed in place rather
-// than stripped to plain text 鈥?preserving cross-link information
+// than stripped to plain text — preserving cross-link information
 // whenever the display text or surface form unambiguously identifies a
 // live page.
 //
@@ -1914,7 +1910,7 @@ func (s *wikiIngestService) sanitizeDeadSummaryLinks(
 // The fetcher already filters out archived / system pages, so missing
 // entries naturally translate to "not live" without an extra check.
 //
-// titleToSlug is keyed by the page's exact title only 鈥?we don't have
+// titleToSlug is keyed by the page's exact title only — we don't have
 // aliases in the lite projection. That's an acceptable trade-off: the
 // reported breakage pattern is "slug munged, display = title", not
 // "slug munged, display = alias", so display-by-title carries the
@@ -1948,14 +1944,15 @@ func (s *wikiIngestService) resolveLiveSlugs(
 // the dead slug can be repaired:
 //
 //   - If the resolver maps the dead slug to a live one (typically via
-//     display-text reverse lookup or hyphen-normalized equality 鈥?//     see resolveDeadSlug), the link is REWRITTEN with the corrected
+//     display-text reverse lookup or hyphen-normalized equality —
+//     see resolveDeadSlug), the link is REWRITTEN with the corrected
 //     slug. Display text is preserved.
 //   - If no live candidate is close enough, the link is STRIPPED to
 //     plain text (display text when present; otherwise a humanized
 //     last-segment of the slug). This is the original behaviour.
 //
 // References inside fenced code, indented code and inline code are literal
-// examples rather than links, and are left untouched 鈥?the same rule
+// examples rather than links, and are left untouched — the same rule
 // derivation and repair use.
 //
 // The resolver is optional: when liveSlugs / titleToSlug are nil or
@@ -2001,7 +1998,7 @@ func stripDeadWikiLinks(
 				replacement = "[[" + resolved + "]]"
 			}
 		} else if display != "" {
-			// (2) Strip 鈥?best-effort plain text, preferring the
+			// (2) Strip — best-effort plain text, preferring the
 			// LLM-supplied display text.
 			replacement = display
 		} else {
@@ -2028,7 +2025,7 @@ func stripDeadWikiLinks(
 
 // cleanDeadLinks rewrites `[[slug]]` references in the batch's affected
 // pages whose targets no longer exist (or were archived). Pure text
-// cleanup 鈥?no LLM call.
+// cleanup — no LLM call.
 //
 // Scope is intentionally limited to the slugs touched by this batch:
 // at 4w-document scale the legacy "scan every page in the KB" path was
@@ -2074,7 +2071,7 @@ func (s *wikiIngestService) cleanDeadLinks(ctx context.Context, kbID string, aff
 		}
 
 		// (2) Classify out-links as live vs dead via one batched
-		// ExistsSlugs query. Empty slug list 鈫?no-op.
+		// ExistsSlugs query. Empty slug list → no-op.
 		liveMap, err := s.wikiService.ExistsSlugs(ctx, kbID, []string(page.OutLinks))
 		if err != nil {
 			logger.Warnf(ctx, "wiki: ExistsSlugs failed during dead-link cleanup for %s: %v", slug, err)
@@ -2094,7 +2091,7 @@ func (s *wikiIngestService) cleanDeadLinks(ctx context.Context, kbID string, aff
 		}
 
 		// (3) Build the title->slug reverse-lookup map for fuzzy
-		// resolve. We pull titles for the live slugs only 鈥?those
+		// resolve. We pull titles for the live slugs only — those
 		// are the candidates a dead reference could be remapped to.
 		titles := batchCtx.SlugTitleMany(ctx, []string(page.OutLinks))
 		titleToSlug := make(map[string]string, len(titles))
@@ -2130,7 +2127,7 @@ func (s *wikiIngestService) cleanDeadLinks(ctx context.Context, kbID string, aff
 //
 // Scope is intentionally limited to two slug sets:
 //
-//  1. The affected pages themselves 鈥?we only rewrite their content.
+//  1. The affected pages themselves — we only rewrite their content.
 //  2. The candidate refs come from (a) the affected pages' existing
 //     out-links (already known to be relevant via prior linkification
 //     or manual edits) plus (b) the batch's freshly-written sibling
@@ -2251,7 +2248,7 @@ const wikiTaxonomyRelevantTopK = 3
 // fed forward as "existing folders" so later chunks converge onto the same tree.
 const wikiTaxonomyPlanChunkSize = 60
 
-const wikiTaxonomyEmptyTreeHint = "(none yet 鈥?this knowledge base has no folders, design a fresh directory)"
+const wikiTaxonomyEmptyTreeHint = "(none yet — this knowledge base has no folders, design a fresh directory)"
 
 type wikiTaxonomyNode struct {
 	children map[string]*wikiTaxonomyNode
@@ -2329,7 +2326,7 @@ func formatExistingTaxonomyForPrompt(paths [][]string) string {
 // Backed by idx_wiki_pages_source_refs (GIN jsonb_path_ops, migration
 // 000041) for bare knowledge IDs, with an escaped text-LIKE fallback for
 // legacy "kid|title" entries.
-// We project to slugs only 鈥?no need to load full row content for a
+// We project to slugs only — no need to load full row content for a
 // per-doc snapshot.
 //
 // Index/log slugs (wiki-intrinsic system pages) never carry real
@@ -2360,8 +2357,8 @@ func (s *wikiIngestService) getExistingPageSlugsForKnowledge(ctx context.Context
 
 // retractStalePages handles pages that were previously linked to this document
 // but are no longer produced by the updated extraction.
-// - Single-source stale pages 鈫?deleted
-// - Multi-source stale pages 鈫?LLM retract to clean content synchronously
+// - Single-source stale pages → deleted
+// - Multi-source stale pages → LLM retract to clean content synchronously
 
 // Build set of newly affected slugs (including summary)
 
@@ -2369,9 +2366,9 @@ func (s *wikiIngestService) getExistingPageSlugsForKnowledge(ctx context.Context
 
 // Remove this doc's source ref
 
-// No other sources 鈫?delete the page
+// No other sources → delete the page
 
-// Multi-source 鈫?remove ref, queue retract
+// Multi-source → remove ref, queue retract
 
 // extractedItem represents a single extracted entity or concept.
 //
@@ -2429,12 +2426,12 @@ const indexIntroSummaryCap = 200
 //   - First-time generation (no existing intro, or only the legacy
 //     placeholder): the LLM gets a CAPPED window of the most recent
 //     summary pages (most-recently-updated wins). Compare with the
-//     legacy path which loaded ALL summaries 鈥?at 4w-document scale
+//     legacy path which loaded ALL summaries — at 4w-document scale
 //     that produced multi-MB prompts that simply broke the context
 //     window and silently fell back to a hardcoded intro.
 //   - Incremental update: the LLM gets only the existing intro plus
 //     the change description for THIS batch. Document summaries are
-//     intentionally NOT included 鈥?at scale the change-description
+//     intentionally NOT included — at scale the change-description
 //     alone is enough signal for "what landed?", and excluding the
 //     full summary set keeps the prompt size bounded regardless of
 //     KB size.
@@ -2510,7 +2507,7 @@ func (s *wikiIngestService) rebuildIndexPage(ctx context.Context, chatModel chat
 	case changeDesc != "":
 		// Incremental update: only the existing intro + this batch's
 		// change description go into the prompt. We deliberately stop
-		// passing the full DocumentSummaries set here 鈥?at 4w docs it
+		// passing the full DocumentSummaries set here — at 4w docs it
 		// would re-flood the context every batch, and the
 		// change-description block already encodes the "what just
 		// changed" signal the prompt is asking for.
@@ -2552,15 +2549,15 @@ func (s *wikiIngestService) rebuildIndexPage(ctx context.Context, chatModel chat
 // Returns (summary, content). If no SUMMARY line found, summary is empty.
 func splitSummaryLine(raw string) (summary string, content string) {
 	raw = strings.TrimSpace(raw)
-	if strings.HasPrefix(raw, "SUMMARY:") || strings.HasPrefix(raw, "SUMMARY锛?) {
+	if strings.HasPrefix(raw, "SUMMARY:") || strings.HasPrefix(raw, "SUMMARY：") {
 		idx := strings.IndexByte(raw, '\n')
 		if idx < 0 {
 			// Only one line
-			return strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(raw, "SUMMARY:"), "SUMMARY锛?)), ""
+			return strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(raw, "SUMMARY:"), "SUMMARY：")), ""
 		}
 		summaryLine := raw[:idx]
 		summaryLine = strings.TrimPrefix(summaryLine, "SUMMARY:")
-		summaryLine = strings.TrimPrefix(summaryLine, "SUMMARY锛?)
+		summaryLine = strings.TrimPrefix(summaryLine, "SUMMARY：")
 		return strings.TrimSpace(summaryLine), strings.TrimSpace(raw[idx+1:])
 	}
 	return "", raw
@@ -2584,11 +2581,13 @@ func (s *wikiIngestService) publishDraftPages(
 		if page == nil {
 			continue
 		}
-		// 鎭㈠鏈熼棿鍚岃矾寰勫彲鑳藉凡灞炰簬鏂伴〉闈紱鍙彂甯冩湰杞洖鎵у搴旂殑椤甸潰 ID銆?		if len(expectedIDs) > 0 && expectedIDs[0][slug] != page.ID {
+		// 恢复期间同路径可能已属于新页面；只发布本轮回执对应的页面 ID。
+		if len(expectedIDs) > 0 && expectedIDs[0][slug] != page.ID {
 			continue
 		}
 		if page.Status == types.WikiPageStatusDraft {
-			// 璇诲彇鍚庣殑椤甸潰鍙兘宸茶鍏朵粬鎵规鏇存柊锛涘彂甯冨彧鎸夎韩浠戒慨鏀圭姸鎬侊紝涓嶈兘鍥炲啓鏃у厓鏁版嵁銆?			if err := s.wikiService.PublishDraftPage(ctx, page.TenantID, kbID, page.ID, slug); err != nil {
+			// 读取后的页面可能已被其他批次更新；发布只按身份修改状态，不能回写旧元数据。
+			if err := s.wikiService.PublishDraftPage(ctx, page.TenantID, kbID, page.ID, slug); err != nil {
 				logger.Warnf(ctx, "wiki ingest: failed to publish page %s: %v", slug, err)
 				publishErrors = append(publishErrors, err)
 			}
@@ -2645,10 +2644,10 @@ func xmlEscape(s string) string {
 
 // deduplicateExtractedBatch deduplicates both entities and concepts against
 // existing wiki pages in a single LLM call. Pre-filters candidates via the
-// pg_trgm trigram index on lower(title) 鈥?every new item issues a
+// pg_trgm trigram index on lower(title) — every new item issues a
 // FindSimilarPages probe and the union of top-K hits across all items is
 // the candidate set. This replaces the legacy "ListAllPages + Go-side
-// surface-form Jaccard" path that scaled O(P 脳 N) on large KBs.
+// surface-form Jaccard" path that scaled O(P × N) on large KBs.
 //
 // The KB-id-keyed query relies on idx_wiki_pages_title_trgm (added in
 // migration 000041); pg_search environments load pg_trgm in the same
@@ -2675,8 +2674,9 @@ func (s *wikiIngestService) deduplicateExtractedBatch(
 	// itemCandidates additionally records, per new item, the slugs that
 	// surfaced for THAT item specifically. The prompt only ever sees the
 	// flattened union, so validMerge below uses this per-item scoping to
-	// reject a merge whose target was pulled in for a *different* item 鈥?	// the class of hallucination the union otherwise enables (e.g. weak
-	// models emitting entity/tencent-open 鈫?entity/hiring-agent, which
+	// reject a merge whose target was pulled in for a *different* item —
+	// the class of hallucination the union otherwise enables (e.g. weak
+	// models emitting entity/tencent-open → entity/hiring-agent, which
 	// share no trigram signal and were never candidates for each other).
 	candidatePages := make(map[string]*types.WikiPageLite)
 	itemCandidates := make(map[string]map[string]bool)
@@ -2741,7 +2741,7 @@ func (s *wikiIngestService) deduplicateExtractedBatch(
 	}
 
 	if len(candidatePages) == 0 {
-		// No similar existing pages 鈥?identity reservations still make
+		// No similar existing pages — identity reservations still make
 		// concurrent batches converge before they materialize new pages.
 		logger.Infof(ctx, "wiki ingest: no similar existing pages found for %d new items", len(entities)+len(concepts))
 		return stabilize()
@@ -2751,7 +2751,7 @@ func (s *wikiIngestService) deduplicateExtractedBatch(
 
 	// Group each new item with ONLY the existing pages that surfaced for
 	// its own similarity probe. Presenting the model two flat lists (all
-	// new items 脳 all candidates) invites cross-item mispairings 鈥?it has
+	// new items × all candidates) invites cross-item mispairings — it has
 	// no way to tell which candidate is relevant to which item, so a weak
 	// model pairs unrelated slugs that merely coexist in the prompt. A
 	// per-item shortlist turns dedup into a local yes/no decision against
@@ -2822,7 +2822,7 @@ func (s *wikiIngestService) deduplicateExtractedBatch(
 
 	validMerge := func(srcSlug, dstSlug string) bool {
 		if reason := dedupMergeRejectReason(srcSlug, dstSlug, itemCandidates[srcSlug]); reason != "" {
-			logger.Warnf(ctx, "wiki ingest: dedup rejected %s 鈫?%s (%s)", srcSlug, dstSlug, reason)
+			logger.Warnf(ctx, "wiki ingest: dedup rejected %s → %s (%s)", srcSlug, dstSlug, reason)
 			return false
 		}
 		return true
@@ -2833,7 +2833,7 @@ func (s *wikiIngestService) deduplicateExtractedBatch(
 			continue
 		}
 		if existingSlug, ok := dedupeResult.Merges[item.Slug]; ok && validMerge(item.Slug, existingSlug) {
-			logger.Infof(ctx, "wiki ingest: dedup merge %s 鈫?%s", item.Slug, existingSlug)
+			logger.Infof(ctx, "wiki ingest: dedup merge %s → %s", item.Slug, existingSlug)
 			mergeTargets[item.Slug] = existingSlug
 		}
 	}
@@ -2842,7 +2842,7 @@ func (s *wikiIngestService) deduplicateExtractedBatch(
 			continue
 		}
 		if existingSlug, ok := dedupeResult.Merges[item.Slug]; ok && validMerge(item.Slug, existingSlug) {
-			logger.Infof(ctx, "wiki ingest: dedup merge %s 鈫?%s", item.Slug, existingSlug)
+			logger.Infof(ctx, "wiki ingest: dedup merge %s → %s", item.Slug, existingSlug)
 			mergeTargets[item.Slug] = existingSlug
 		}
 	}
@@ -2859,7 +2859,7 @@ func (s *wikiIngestService) deduplicateExtractedBatch(
 //     HTTP 408/429/5xx, context deadline exceeded (when the parent ctx is
 //     still alive), or generic "timeout"/"connection reset" wording.
 //     4xx (except 408/429) is a caller-side fault and fails fast.
-//   - Backoff is exponential base 2s: 2s, 4s, 8s 鈥?roughly wikiLLMBackoffBase
+//   - Backoff is exponential base 2s: 2s, 4s, 8s — roughly wikiLLMBackoffBase
 //   - 2^(attempt-1). Honors ctx cancellation so the task can abort.
 //
 // This exists because wiki ingest makes several independent LLM calls per
@@ -2868,8 +2868,8 @@ func (s *wikiIngestService) deduplicateExtractedBatch(
 // summary page permanently. Retries plus failedOps requeuing (see
 // mapOneDocument) turn those events into at-most-a-few-minute hiccups.
 //
-// Callers that need the provider stop reason 鈥?or that write a page body and
-// therefore care whether the answer was cut off 鈥?use
+// Callers that need the provider stop reason — or that write a page body and
+// therefore care whether the answer was cut off — use
 // generateWithTemplateResult instead.
 func (s *wikiIngestService) generateWithTemplate(ctx context.Context, chatModel chat.Chat, promptTpl string, data map[string]string) (string, error) {
 	result, err := s.generateWithTemplateResult(ctx, chatModel, promptTpl, data)
@@ -2890,7 +2890,7 @@ type wikiTemplateResult struct {
 // errWikiPageRewriteTruncated is returned when the editor model stopped at the
 // completion budget and every continuation round did too. The caller treats it
 // like any other reduce failure: it logs, keeps the existing page, and flags the
-// addition as failed 鈥?a truncated page is never written.
+// addition as failed — a truncated page is never written.
 var errWikiPageRewriteTruncated = errors.New("wiki page rewrite truncated at the completion budget")
 
 // isLengthStopFinishReason reports whether a provider finish reason means the
@@ -2911,8 +2911,8 @@ func isLengthStopFinishReason(reason string) bool {
 //
 // Why continuation lives here: reduce hands the editor the WHOLE page and takes
 // back a full rewrite (see reduceSlugUpdates), so the model's output is not a
-// summary of the page, it IS the page. Long enumerations 鈥?a certificate ledger
-// with a hundred-plus holder rows 鈥?are emitted row by row and the provider
+// summary of the page, it IS the page. Long enumerations — a certificate ledger
+// with a hundred-plus holder rows — are emitted row by row and the provider
 // stops the model mid-table. Before this, the fragment was persisted verbatim:
 // a 146-row source table became a 119-row page, the page history showed an
 // ordinary edit, and nothing in the logs said "truncated".
@@ -2922,9 +2922,6 @@ func (s *wikiIngestService) generateWithTemplateResult(
 	promptTpl string,
 	data map[string]string,
 ) (wikiTemplateResult, error) {
-	if err := ctx.Err(); err != nil {
-		return wikiTemplateResult{}, err
-	}
 	tmpl, err := template.New("wiki").Parse(promptTpl)
 	if err != nil {
 		return wikiTemplateResult{}, fmt.Errorf("parse template: %w", err)
@@ -2964,20 +2961,7 @@ func (s *wikiIngestService) generateWithTemplateResult(
 		)
 	}
 	thinking := false
-	output, err := wikiOutputBudget(chatModel, messages)
-	if err != nil {
-		return wikiTemplateResult{}, err
-	}
-	opts := &chat.ChatOptions{Temperature: 0.3, Thinking: &thinking, MaxTokens: output}
-	// The JSON-contract passes (extraction, candidate slugs, citation
-	// resolution, deduplication, taxonomy planning) permanently fail their
-	// stage when a model writes unescaped ASCII quotes inside a string
-	// value. Requesting structured output makes OpenAI-compatible providers
-	// constrain the reply to valid JSON; providers without response_format
-	// support ignore it and fall back to cleanLLMJSON's repair pass.
-	if wikiPromptExpectsJSON(purpose) {
-		opts.Format = wikiJSONObjectFormat
-	}
+	opts := &chat.ChatOptions{Temperature: 0.3, Thinking: &thinking, MaxTokens: wikiLLMMaxTokens}
 	prefixFingerprint := chat.PromptPrefixFingerprint(messages, opts)
 	warmupKey := ""
 	if promptTpl == agent.WikiPageModifyUserPrompt {
@@ -3003,27 +2987,6 @@ func (s *wikiIngestService) generateWithTemplateResult(
 	)
 
 	meter, _ := ctx.Value(wikiMeterKey{}).(wikiMeter)
-	steps, _ := ctx.Value(wikiMapStepsKey{}).(*wikiMapSteps)
-	var hash string
-	if steps != nil {
-		hash = wikiMapRequestHash(chatModel, purpose, requestJSON, urlMap)
-		if res, ok := steps.saved[hash]; ok && validWikiMapStep(purpose, res) {
-			return res, nil
-		}
-	}
-	finish := func(value any) (wikiTemplateResult, error) {
-		result, _ := value.(wikiTemplateResult)
-		result.Content = unmaskImageURLs(result.Content, urlMap)
-		if err := steps.save(ctx, hash, purpose, result); err != nil {
-			if wikiStepFenced(ctx, err) {
-				return wikiTemplateResult{}, fmt.Errorf("save wiki map step: %w", err)
-			}
-			// A transient cache failure must not discard a good model response
-			// or trigger a costly whole-document fallback. Plan writes stay fenced.
-			logger.Warnf(ctx, "wiki ingest: could not checkpoint %s: %v", purpose, err)
-		}
-		return result, nil
-	}
 	execute := func() (interface{}, error) {
 		releaseWarmup := func() {}
 		if tenantScoped && promptTpl == agent.WikiPageModifyUserPrompt && strings.TrimSpace(maskedData["SharedSourceContexts"]) != "" {
@@ -3033,25 +2996,7 @@ func (s *wikiIngestService) generateWithTemplateResult(
 				return wikiTemplateResult{}, warmupErr
 			}
 		}
-		if tenantScoped {
-			// Only the singleflight leader owns the warmup and request key.
-			// Some SDKs return long after cancellation. Release waiting peers
-			// and let a fresh delivery start without joining the dead request.
-			// Wait for a racing callback before singleflight promotes a new key.
-			released := make(chan struct{})
-			stop := context.AfterFunc(ctx, func() {
-				defer close(released)
-				s.llmRequests.Forget(requestKey)
-				releaseWarmup()
-			})
-			defer func() {
-				if stop() {
-					releaseWarmup()
-				} else {
-					<-released
-				}
-			}()
-		}
+		defer releaseWarmup()
 
 		// call runs one LLM request under the bounded transient-error retry
 		// policy and hands back the full response (the caller needs
@@ -3068,14 +3013,6 @@ func (s *wikiIngestService) generateWithTemplateResult(
 						"%w: wiki rewrite input is %d bytes, exceeding WEKNORA_WIKI_REWRITE_MAX_INPUT_BYTES (%d)",
 						errWikiInputLimit, size, rewriteLimit)
 				}
-			}
-			callOpts := *opts
-			if len(msgs) > len(messages) {
-				limit, limitErr := wikiOutputBudget(chatModel, msgs)
-				if limitErr != nil {
-					return nil, limitErr
-				}
-				callOpts.MaxTokens = limit
 			}
 			var lastErr error
 			for attempt := 1; attempt <= wikiLLMMaxAttempts; attempt++ {
@@ -3108,12 +3045,6 @@ func (s *wikiIngestService) generateWithTemplateResult(
 				}
 				if callErr == nil {
 					callErr = errors.New("LLM returned nil response")
-				}
-				// Stay inside the existing retry and metering budget. Clearing
-				// Format also prevents another downgrade on later attempts.
-				if len(callOpts.Format) > 0 && attempt < wikiLLMMaxAttempts && responseFormatUnsupported(callErr) {
-					callOpts.Format = nil
-					continue
 				}
 				lastErr = callErr
 
@@ -3220,7 +3151,9 @@ func (s *wikiIngestService) generateWithTemplateResult(
 		if executeErr != nil {
 			return wikiTemplateResult{}, executeErr
 		}
-		return finish(value)
+		result, _ := value.(wikiTemplateResult)
+		result.Content = unmaskImageURLs(result.Content, urlMap)
+		return result, nil
 	}
 	resultCh := s.llmRequests.DoChan(requestKey, execute)
 
@@ -3235,26 +3168,9 @@ func (s *wikiIngestService) generateWithTemplateResult(
 			}
 			return wikiTemplateResult{}, result.Err
 		}
-		return finish(result.Val)
-	}
-}
-
-// wikiJSONObjectFormat pins the JSON-contract wiki passes to structured
-// output. The schema stays deliberately loose: each pass already documents
-// its exact shape in the prompt, and a tight schema could drop fields the
-// pipeline tolerates or force placeholders the model would otherwise omit.
-var wikiJSONObjectFormat = json.RawMessage(`{"type":"object"}`)
-
-// wikiPromptExpectsJSON reports whether the template behind purpose answers
-// with a JSON object. The page-modify, summary and index-intro templates
-// answer with markdown prose and must keep free-form output.
-func wikiPromptExpectsJSON(purpose string) bool {
-	switch purpose {
-	case "wiki_knowledge_extract", "wiki_candidate_slug", "wiki_chunk_citation",
-		"wiki_deduplication", "wiki_taxonomy_plan":
-		return true
-	default:
-		return false
+		rewritten, _ := result.Val.(wikiTemplateResult)
+		rewritten.Content = unmaskImageURLs(rewritten.Content, urlMap)
+		return rewritten, nil
 	}
 }
 
@@ -3316,8 +3232,8 @@ func (s *wikiIngestService) awaitWikiPromptWarmup(ctx context.Context, key strin
 // permanent" choice keeps retries cheap and avoids masking real bugs.
 //
 // We treat the following as transient:
-//   - HTTP 408 (client request timeout 鈥?upstream usually didn't process),
-//     429 (rate-limited 鈥?retry after backoff may succeed), 5xx (any
+//   - HTTP 408 (client request timeout — upstream usually didn't process),
+//     429 (rate-limited — retry after backoff may succeed), 5xx (any
 //     server-side fault, including the 504 "Remote error, timeout with
 //     60" we see from the gateway in front of several LLM providers).
 //   - Wrapped context.DeadlineExceeded when the parent ctx is still alive
@@ -3330,18 +3246,19 @@ func (s *wikiIngestService) awaitWikiPromptWarmup(ctx context.Context, key strin
 // body as rate limiting rather than authorization failure. Providers embed
 // the response body in their errors ("API request failed with status 403:
 // {...}"), and some gateways throttle with 403 (e.g. code 0x04030020,
-// "璋冪敤棰戠巼锛坬pm锛夎秴闄?) instead of the standard 429, so the status alone
+// "调用频率（qpm）超限") instead of the standard 429, so the status alone
 // is not enough to classify the failure.
 var rateLimitErrorIndicators = []string{
-	"qpm",        // 缃戝叧 qpm 閰嶉锛?x04030020锛?	"qps",        // 缃戝叧 qps 閰嶉
+	"qpm",        // 网关 qpm 配额（0x04030020）
+	"qps",        // 网关 qps 配额
 	"rate limit", // OpenAI-style "rate limit reached"
 	"rate_limit",
 	"too many requests", // RFC 6585 language
 	"throttl",           // "throttled"
-	"璋冪敤棰戠巼",              // 涓枃缃戝叧甯歌鎺緸
-	"棰戠巼瓒呴檺",
-	"璇锋眰杩囦簬棰戠箒",
-	"绻佸繖", // "鏈嶅姟绻佸繖锛岃绋嶅悗閲嶈瘯"
+	"调用频率",              // 中文网关常见措辞
+	"频率超限",
+	"请求过于频繁",
+	"繁忙", // "服务繁忙，请稍后重试"
 	"try again later",
 	"retry later",
 	"slow down",
@@ -3351,7 +3268,7 @@ func isTransientLLMError(ctx context.Context, err error) bool {
 	if err == nil {
 		return false
 	}
-	// Never retry after the parent ctx itself expired 鈥?the task is
+	// Never retry after the parent ctx itself expired — the task is
 	// being cancelled and the next attempt would just fail again.
 	if ctx.Err() != nil {
 		return false
@@ -3362,7 +3279,7 @@ func isTransientLLMError(ctx context.Context, err error) bool {
 		return true
 	}
 	// Providers that bubble HTTP status up formatted as
-	// "API request failed with status NNN: ..." 鈥?match that first.
+	// "API request failed with status NNN: ..." — match that first.
 	for _, s := range []string{
 		"status 408", "status 429",
 		"status 500", "status 501", "status 502", "status 503", "status 504",
@@ -3376,7 +3293,7 @@ func isTransientLLMError(ctx context.Context, err error) bool {
 	lower := strings.ToLower(msg)
 	// Some gateways report QPM/QPS throttling as HTTP 403 instead of 429
 	// (e.g. a MaaS gateway returning code 0x04030020, message
-	// "璋冪敤棰戠巼锛坬pm锛夎秴闄?). A plain 403 is usually an authorization
+	// "调用频率（qpm）超限"). A plain 403 is usually an authorization
 	// failure and must NOT be retried, so this stays gated on rate-limit
 	// indicators in the response body, which provider errors embed:
 	// "API request failed with status 403: {"code":0x04030020,...}".
@@ -3411,7 +3328,7 @@ func isTransientLLMError(ctx context.Context, err error) bool {
 // (written by cleanupWikiOnKnowledgeDelete) as a fast path, then falls back
 // to the DB. A nil result from GetKnowledgeByIDOnly also counts as gone: the
 // repo layer uses GORM First() which filters soft-deleted rows, so a
-// soft-deleted knowledge surfaces as "not found" here 鈥?exactly what we want.
+// soft-deleted knowledge surfaces as "not found" here — exactly what we want.
 // Other lookup errors leave liveness unknown and must reach the caller so it
 // can retry instead of discarding the document's pending work.
 func (s *wikiIngestService) isKnowledgeGone(ctx context.Context, kbID, knowledgeID string) (bool, error) {
@@ -3491,7 +3408,7 @@ func (s *wikiIngestService) filterLiveUpdates(
 
 // reconstructContent rebuilds document text from chunks.
 //
-// This only concatenates text-type chunks 鈥?image OCR / caption information is
+// This only concatenates text-type chunks — image OCR / caption information is
 // stored on image_ocr / image_caption child chunks (see image_multimodal.go),
 // not on the parent text chunk's ImageInfo field. Callers that need the full
 // enriched content (with OCR / captions inlined) should call
@@ -3505,7 +3422,8 @@ func reconstructContent(chunks []*types.Chunk) string {
 		}
 	}
 
-	// 閲嶅彔鍘婚噸涓庢帓搴忕粺涓€浜ょ粰鍏叡閫昏緫锛堟寜鏂囨湰鍖归厤锛屽吋瀹硅ˉ鍐欒〃澶?/ HTML 瀹炰綋锛夈€?	return searchutil.MergeTextChunks(textChunks, "\n")
+	// 重叠去重与排序统一交给公共逻辑（按文本匹配，兼容补写表头 / HTML 实体）。
+	return searchutil.MergeTextChunks(textChunks, "\n")
 }
 
 // reconstructEnrichedContent rebuilds document text and inlines image_info
@@ -3723,7 +3641,7 @@ func appendUnique(arr types.StringArray, s string) types.StringArray {
 var minTextContentRunes = 10
 
 var (
-	// Markdown image references like ![alt](path) 鈥?pure visual placeholders
+	// Markdown image references like ![alt](path) — pure visual placeholders
 	// with no extractable text, so the whole reference is removed.
 	mdImageRefRE = regexp.MustCompile(`!\[[^\]]*\]\([^)]*\)`)
 
@@ -3753,14 +3671,14 @@ var (
 	// e.g. <image url="...">. Capture both double- and single-quoted forms.
 	imageURLAttrRE = regexp.MustCompile(`(?i)<image\b[^>]*\surl\s*=\s*(?:"([^"]*)"|'([^']*)')`)
 
-	imagePlaceholderTokenRE = regexp.MustCompile(`(?i)wkimg\s*[:锛?_\-]?\s*[0-9]{1,6}`)
+	imagePlaceholderTokenRE = regexp.MustCompile(`(?i)wkimg\s*[:：/_\-]?\s*[0-9]{1,6}`)
 
 	// looseImagePlaceholderTokenRE matches a whole token that the synthesis
 	// model may have rewritten with a different separator (wkimg/0010,
 	// wkimg_0010, wkimg-0010, "wkimg 0010", full-width colon). The numeric
 	// suffix still identifies the image, so these are normalised back to the
 	// canonical wkimg:0010 form before lookup.
-	looseImagePlaceholderTokenRE = regexp.MustCompile(`(?i)^wkimg\s*[:锛?_\-]?\s*([0-9]{1,6})$`)
+	looseImagePlaceholderTokenRE = regexp.MustCompile(`(?i)^wkimg\s*[:：/_\-]?\s*([0-9]{1,6})$`)
 )
 
 func maskTemplateDataImageURLs(data map[string]string) (map[string]string, map[string]string) {
@@ -3940,7 +3858,7 @@ func replaceImagePlaceholderTokens(s string, urlMap map[string]string) string {
 // This shape matters: when VLM OCR succeeds on a scanned PDF page, the
 // extracted text reaches downstream code wrapped in <image_ocr> tags inside
 // an <image> block. A naive "strip the whole <image>...</image> block"
-// approach would discard the OCR text 鈥?the exact opposite of what we want.
+// approach would discard the OCR text — the exact opposite of what we want.
 func stripImageMarkup(s string) string {
 	s = imageOriginalBlockRE.ReplaceAllString(s, "")
 	s = mdImageRefRE.ReplaceAllString(s, "")
@@ -3979,11 +3897,7 @@ func cleanLLMJSON(s string) string {
 	s = strings.TrimPrefix(s, "```")
 	s = strings.TrimSuffix(s, "```")
 	s = strings.TrimSpace(s)
-	// Repair the stray quotes before escaping control characters: with the
-	// string boundaries fixed, the control-character pass below sees the
-	// real string spans instead of spans flipped by a stray quote. Both
-	// passes are no-ops on already-valid JSON.
-	return sanitizeJSONString(common.RepairUnescapedQuotes(s))
+	return sanitizeJSONString(s)
 }
 
 // sanitizeJSONString sanitizes a string that is intended to be parsed as JSON,
