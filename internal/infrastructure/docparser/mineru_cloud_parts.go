@@ -98,6 +98,7 @@ func (c *MinerUCloudReader) readCloudPart(ctx context.Context, req *types.ReadRe
 	return &types.ReadResult{
 		MarkdownContent: md, ImageRefs: refs,
 		SourceBlocks: minerUSourceBlocks(md, contentList, req.FileType),
+		PageTexts:       minerUPageTexts(contentList, req.FileType),
 	}, nil
 }
 
@@ -164,6 +165,12 @@ func (c *MinerUCloudReader) readSplitPDF(ctx context.Context, req *types.ReadReq
 			merged.SourceBlocks = append(merged.SourceBlocks, block)
 		}
 		markdown.WriteString(md)
+		// Page texts are numbered within their part; shift them back to
+		// original PDF page numbers before merging.
+		for _, pt := range result.PageTexts {
+			pt.Page += part.first - 1
+			merged.PageTexts = append(merged.PageTexts, pt)
+		}
 		logger.Infof(ctx, "[MinerUCloud] Completed part %d/%d pages %d-%d", i+1, len(parts), part.first, part.last)
 	}
 	merged.MarkdownContent = markdown.String()
