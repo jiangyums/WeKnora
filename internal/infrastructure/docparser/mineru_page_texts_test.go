@@ -13,20 +13,9 @@ func TestMinerUPageTextsGroupsByPage(t *testing.T) {
 		{Type: "text", Text: "同页续文", PageIdx: intPtr(1)},
 		{Type: "text", Text: "无页码的块", PageIdx: nil},
 	}
-	raw, err := json.Marshal(struct {
-		Results map[string]struct {
-			ContentList []minerUContentItem `json:"content_list"`
-		} `json:"results"`
-	}{Results: map[string]struct {
-		ContentList []minerUContentItem `json:"content_list"`
-	}{"document": {ContentList: doc}}})
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
-	}
-	// minerUPageTexts expects the raw content_list array, not the envelope.
 	inner, err := json.Marshal(doc)
 	if err != nil {
-		t.Fatalf("marshal inner: %v", err)
+		t.Fatalf("marshal: %v", err)
 	}
 	got := minerUPageTexts(inner, "pdf")
 	if len(got) != 2 {

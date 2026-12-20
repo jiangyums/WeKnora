@@ -76,7 +76,7 @@ func TestPagesFromPageTexts(t *testing.T) {
 	// Parser-attributed pages keep every passage on its original page —
 	// the faithful path that does not depend on text alignment.
 	pts := []types.PageText{
-		{Page: 1, Text: "# 编者按\\n\\n正文一" },
+		{Page: 1, Text: "# 编者按\n\n正文1" },
 		{Page: 10, Text: "第十页正文" },
 		{Page: 50, Text: "   " }, // blank page dropped
 	}
