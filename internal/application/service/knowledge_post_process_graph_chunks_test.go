@@ -238,30 +238,3 @@ func TestKnowledgePostProcessGraphEnqueueSelection(t *testing.T) {
 	}, queue.taskTypes)
 	assert.Equal(t, 2, repo.expectedSubtasks, "summary plus one batched graph extract slot")
 }
-type graphReleaseCounter struct {
-	*wikiEnqueueFailureKnowledgeRepo
-	released int
-}
-
-func (r *graphReleaseCounter) FinalizeSubtask(context.Context, string, int) (int, bool, error) {
-	r.released++
-	return 0, false, nil
-}
-
-type cancelGraphQueue struct {
-	wikiEnqueueFailureTaskQueue
-	cancel          context.CancelFunc
-	failSecond      bool
-	cancelOnSummary bool
-}
-
-func (q *cancelGraphQueue) Enqueue(task *asynq.Task, opts ...asynq.Option) (*asynq.TaskInfo, error) {
-	if q.failSecond && task.Type() == types.TypeChunkExtract && len(q.extractChunkIDs) == 1 {
-		return nil, context.Canceled
-	}
-	info, err := q.wikiEnqueueFailureTaskQueue.Enqueue(task, opts...)
-	if task.Type() == types.TypeChunkExtract || (q.cancelOnSummary && task.Type() == types.TypeSummaryGeneration) {
-		q.cancel()
-	}
-	return info, err
-}

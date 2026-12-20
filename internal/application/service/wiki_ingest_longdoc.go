@@ -790,6 +790,7 @@ func (s *wikiIngestService) generateDocumentSummary(
 	if len(segments) == 0 {
 		return "", 0, errors.New("generate summary: empty document segments")
 	}
+	budget := wikiSegmentBudget(chatModel)
 	contentInstructions := ""
 	if batchCtx != nil {
 		contentInstructions = batchCtx.ContentInstructions
@@ -839,7 +840,7 @@ func (s *wikiIngestService) generateDocumentSummary(
 			reduceRounds++
 			continue
 		}
-		groups := groupSummaryPartsForReduce(parts, maxContentForWiki)
+		groups := groupSummaryPartsForReduce(parts, budget)
 		if len(groups) <= 1 {
 			break
 		}
