@@ -3174,6 +3174,16 @@ func (s *wikiIngestService) generateWithTemplateResult(
 	}
 }
 
+func wikiPromptExpectsJSON(purpose string) bool {
+	switch purpose {
+	case "wiki_knowledge_extract", "wiki_candidate_slug", "wiki_chunk_citation",
+		"wiki_deduplication", "wiki_taxonomy_plan":
+		return true
+	default:
+		return false
+	}
+}
+
 func wikiPromptPurpose(promptTpl string) string {
 	switch promptTpl {
 	case agent.WikiPageModifyUserPrompt:

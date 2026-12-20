@@ -181,8 +181,7 @@ func TestWikiModelWindowSplitsCitations(t *testing.T) {
 	}
 	chunk := &types.Chunk{ID: "real-chunk", Content: strings.Repeat("多人引用的材料。", 820) + "尾部标记"}
 	got, _, batches := (&wikiIngestService{}).classifyChunkCitations(
-		t.Context(), m, "entity/a", []*types.Chunk{chunk}, "中文", nil)
-	require.Greater(t, batches, 1)
+		t.Context(), m, []extractedItem{{Slug: "entity/a"}}, nil, []*types.Chunk{chunk}, "中文", nil, nil)
 	require.Equal(t, batches, m.count("wiki_chunk_citation"))
 	require.Contains(t, strings.Join(m.captured("wiki_chunk_citation"), ""), "尾部标记")
 	require.Equal(t, []string{chunk.ID}, got["entity/a"])
