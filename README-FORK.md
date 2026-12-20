@@ -243,3 +243,15 @@ cd /root/WeKnora && docker compose --profile docker-app --profile docker-fronten
 6. 不碰 `qwen4.service`（本地 llama-server）和 CPU/GPU 的 TEI 重建方式，除非明确要求。
 7. 前端覆盖 `/var/www/weknora-ui` 前先保留其 `config.js`（部署侧数值被手工调过）。
 8. 部署后端要留旧二进制备份，并跑 `/health` 验证。
+
+## 8. 同步 upstream/main 时的注意事项
+
+- **迁移版本号必须领先 upstream 最新**：合并 upstream 前先看它的最新迁移号（`ls migrations/versioned migrations/sqlite | sort | tail`），
+  fork 自己的新迁移一律排在其后。曾撞过号：我们的 `sqlite/000060_wiki_stage_checkpoints` 与 upstream 的
+  `sqlite/000060_wiki_ingest_map_steps` 同号不同内容，golang-migrate 嵌入式驱动直接报
+  `duplicate migration file`（编译期发现不了，只有跑迁移相关测试才暴露）。撞号就把 fork 的迁移 `git mv` 改号。
+- 合并冲突集中在 wiki 流水线（`internal/application/service/wiki_ingest*.go`、`knowledge_post_process.go` 等），
+  解冲突原则：行为类文件以 fork 为底 + `git apply --reject` 重放 upstream 其余改动；测试夹具取 upstream 文件
+  + 补 fork 新增的表；超时常量（`wikiIngestTaskTimeout` 等）保留 fork 版本。
+- 合并后必须跑：`CGO_ENABLED=1 go build ./...`、`go vet ./...`、以及 wiki/graph 相关
+  `go test`（夹具与迁移编号问题只有测试能暴露）。
