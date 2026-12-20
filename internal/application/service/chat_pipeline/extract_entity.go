@@ -1,4 +1,4 @@
-﻿package chatpipeline
+package chatpipeline
 
 import (
 	"context"
@@ -129,10 +129,10 @@ func (p *PluginExtractEntity) OnEvent(ctx context.Context,
 }
 
 // Graph extraction can return many nodes and relations; 4096 tokens can truncate the JSON payload.
-const entityExtractionMaxTokens = 32768
+const entityExtractionMaxTokens = 8192
 
 // ErrModelDeclined marks an LLM response that is prose rather than the
-// requested structured output 鈥?typically a refusal for chunks that carry
+// requested structured output — typically a refusal for chunks that carry
 // no extractable entities (table-of-contents pages, prompts with no content).
 // Retrying the same input cannot change the outcome (issue #3600), so the
 // async chunk-extraction task treats it as a skip. Other callers (the
@@ -144,7 +144,7 @@ var ErrModelDeclined = errors.New("model output is prose, not extractable struct
 func previewDeclinedText(s string) string {
 	runes := []rune(strings.TrimSpace(s))
 	if len(runes) > 120 {
-		return string(runes[:120]) + "鈥?
+		return string(runes[:120]) + "…"
 	}
 	return string(runes)
 }
@@ -415,7 +415,7 @@ func (f *Formater) parseOutput(ctx context.Context, text string) ([]map[string]i
 	}
 	if err != nil {
 		// Distinguish "the model answered in prose" (e.g. it declined to
-		// extract a table-of-contents chunk with a Chinese "鎶辨瓑鈥? refusal)
+		// extract a table-of-contents chunk with a Chinese "抱歉…" refusal)
 		// from "the model produced JSON that is malformed/truncated". A
 		// refusal contains no JSON structure at all; retrying the exact
 		// same input can never succeed, so callers treat it as a terminal
@@ -516,7 +516,7 @@ func (f *Formater) rebuildGraph(ctx context.Context, graph *types.GraphData) {
 	for _, node := range graph.Node {
 		if prenode, ok := nodeMap[node.Name]; ok {
 			logger.Infof(ctx, "Duplicate node ID: %s, merge attribute", node.Name)
-			// 淇panic锛氭鏌ttributes鏄惁涓簄il
+			// 修复panic：检查Attributes是否为nil
 			if node.Attributes == nil {
 				node.Attributes = make([]string, 0)
 			}
@@ -593,9 +593,9 @@ func (f *Formater) extractContent(ctx context.Context, text string) string {
 	default:
 		// Fallback strategies for cases where the fence regex fails to match.
 		// This commonly happens when:
-		//   1. The LLM output is truncated (no closing fence) 鈥?issue #1113 Pattern 3.
+		//   1. The LLM output is truncated (no closing fence) — issue #1113 Pattern 3.
 		//   2. The opening fence is malformed or surrounded by unexpected content,
-		//      so the non-greedy regex falls back to the raw text 鈥?issue #1113 Pattern 1.
+		//      so the non-greedy regex falls back to the raw text — issue #1113 Pattern 1.
 		// Without these fallbacks, the raw text (including backticks) is passed to
 		// json.Unmarshal and fails with `invalid character '`'`.
 		if extracted := stripFencesAndExtract(text, f.formatType); extracted != "" {
