@@ -71,3 +71,23 @@ func TestSegmentPagesDegradesWithoutIndex(t *testing.T) {
 		t.Errorf("non-pdf blocks must degrade to one page, got %+v", pages)
 	}
 }
+
+func TestPagesFromPageTexts(t *testing.T) {
+	// Parser-attributed pages keep every passage on its original page —
+	// the faithful path that does not depend on text alignment.
+	pts := []types.PageText{
+		{Page: 1, Text: "# 编者按\\n\\n正文一" },
+		{Page: 10, Text: "第十页正文" },
+		{Page: 50, Text: "   " }, // blank page dropped
+	}
+	pages := pagesFromPageTexts(pts)
+	if len(pages) != 2 {
+		t.Fatalf("pages = %d, want 2 (blank dropped)", len(pages))
+	}
+	if pages[0].PageNumber != 1 || pages[0].Title != "编者按" {
+		t.Errorf("page 1 = %+v", pages[0])
+	}
+	if pages[1].PageNumber != 10 {
+		t.Errorf("page numbers not preserved: %+v", pages)
+	}
+}

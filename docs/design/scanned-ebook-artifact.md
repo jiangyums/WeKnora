@@ -31,7 +31,7 @@ ReadResult.MarkdownContent + sourceIndex（页码映射）
    │    2. KB 配置开关开启（见 §4）
    │     （MinerU 输出不带 image_source_type，引擎 + 开关即触发条件）
    ▼
-markdown 按原文页码分段（sourceIndex 的 page locator → 区间切分）
+markdown 按原文页码分组（优先 MinerU content_list 的 page_idx 直分组；无 PageTexts 时才回退 sourceIndex 区间切分）
    ▼
 EPUB 打包（纯 CPU，无模型调用）
    ├─ 每页一文件 page-N.xhtml，锚点 id="page-N"（N = 原文页码，1-based）

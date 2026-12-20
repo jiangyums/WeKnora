@@ -33,6 +33,17 @@ type ReadResult struct {
 	// the original file. Optional: engines that know no positions leave it
 	// empty.
 	SourceBlocks []SourceBlock
+	// PageTexts carries per-page text attribution straight from the parser
+	// (MinerU content_list page_idx), so artifacts organized by original page
+	// number do not have to re-derive pages from text alignment.
+	PageTexts []PageText
+}
+
+// PageText is one parser-attributed page of the original document: its
+// 1-based page number and the text belonging to that page.
+type PageText struct {
+	Page int
+	Text string
 }
 
 // ImageRef represents an image reference extracted from the document.

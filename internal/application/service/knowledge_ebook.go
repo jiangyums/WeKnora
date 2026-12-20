@@ -16,13 +16,15 @@ import (
 )
 
 // Metadata keys recorded on the knowledge row for the text-only EPUB
-// artifact. All ebook state lives here — no schema change is needed.
+// artifact and its page attribution. All ebook state lives here — no
+// schema change is needed.
 const (
-	ebookMetaFilePath    = "ebook_file_path"
+	ebookMetaFilePath     = "ebook_file_path"
 	ebookMetaGeneratedAt = "ebook_generated_at"
 	ebookMetaPageCount   = "ebook_page_count"
 	ebookMetaPageBased   = "ebook_page_based"
 	ebookMetaError       = "ebook_error"
+	pageTextsMetaPath    = "page_texts_path"
 )
 
 // segmentPagesByLocator splits final Markdown into per-page segments using
@@ -75,6 +77,25 @@ func segmentPagesByLocator(markdown string, idx *sourceloc.Index) []docparser.EP
 	sortPages(pages)
 	for i := range pages {
 		pages[i].Title = firstHeading(pages[i].Markdown)
+	}
+	return pages
+}
+
+// pagesFromPageTexts builds EPUB pages straight from parser-attributed page
+// text (MinerU content_list page_idx grouping). This is the faithful path:
+// every passage stays on the page MinerU's layout analysis assigned it to,
+// with no text alignment that could cascade-skip a whole run of pages.
+func pagesFromPageTexts(pageTexts []types.PageText) []docparser.EPUBPage {
+	pages := make([]docparser.EPUBPage, 0, len(pageTexts))
+	for _, pt := range pageTexts {
+		if strings.TrimSpace(pt.Text) == "" {
+			continue
+		}
+		pages = append(pages, docparser.EPUBPage{
+			PageNumber: pt.Page,
+			Markdown:   pt.Text,
+			Title:      firstHeading(pt.Text),
+		})
 	}
 	return pages
 }
@@ -143,7 +164,20 @@ func (s *knowledgeService) generateEbookArtifact(
 		return
 	}
 
-	pages := segmentPagesByLocator(convertResult.MarkdownContent, sourceIndex)
+	// Parser-attributed pages win over re-derived alignment: grouping by the
+	// parser's own page_idx keeps every passage on its original page even
+	// when text alignment would cascade-skip a whole run of pages.
+	var pages []docparser.EPUBPage
+	if len(convertResult.PageTexts) > 0 {
+		pages = pagesFromPageTexts(convertResult.PageTexts)
+		s.persistPageTexts(ctx, tenantID, kb, knowledge, convertResult.PageTexts)
+	} else {
+		pages = segmentPagesByLocator(convertResult.MarkdownContent, sourceIndex)
+	}
+	if len(pages) == 0 {
+		return
+	}
+
 	epub, err := docparser.BuildEPUB(knowledge.Title, knowledge.ID, pages)
 	if err != nil {
 		logger.Warnf(ctx, "[ebook] build failed knowledge=%s: %v", knowledge.ID, err)
@@ -168,12 +202,45 @@ func (s *knowledgeService) generateEbookArtifact(
 	meta[ebookMetaFilePath] = savedPath
 	meta[ebookMetaGeneratedAt] = time.Now().UTC().Format(time.RFC3339)
 	meta[ebookMetaPageCount] = len(pages)
-	meta[ebookMetaPageBased] = sourceIndex != nil
+	meta[ebookMetaPageBased] = true
 	delete(meta, ebookMetaError)
 	s.persistEbookMetadata(ctx, tenantID, knowledge, meta)
 
 	logger.Infof(ctx, "[ebook] generated knowledge=%s pages=%d path=%s",
 		knowledge.ID, len(pages), savedPath)
+}
+
+// persistPageTexts stores the parser-attributed page texts as a JSON file so
+// the artifact can be rebuilt later without re-parsing: the page attribution
+// MinerU produced once would otherwise be consumed and lost. Best-effort —
+// a failed persistence only degrades later rebuilds, never the book itself.
+func (s *knowledgeService) persistPageTexts(
+	ctx context.Context,
+	tenantID uint64,
+	kb *types.KnowledgeBase,
+	knowledge *types.Knowledge,
+	pageTexts []types.PageText,
+) {
+	payload, err := json.Marshal(struct {
+		Pages []types.PageText `json:"pages"`
+	}{Pages: pageTexts})
+	if err != nil {
+		logger.Warnf(ctx, "[ebook] marshal page texts failed knowledge=%s: %v", knowledge.ID, err)
+		return
+	}
+	fileSvc := s.resolveFileService(ctx, kb)
+	savedPath, err := fileSvc.SaveBytes(ctx, payload, tenantID,
+		strings.TrimSuffix(ebookFileName(knowledge.FileName), ".epub")+".pages.json", false)
+	if err != nil {
+		logger.Warnf(ctx, "[ebook] persist page texts failed knowledge=%s: %v", knowledge.ID, err)
+		return
+	}
+	meta, err := knowledge.Metadata.Map()
+	if err != nil || meta == nil {
+		meta = map[string]interface{}{}
+	}
+	meta[pageTextsMetaPath] = savedPath
+	s.persistEbookMetadata(ctx, tenantID, knowledge, meta)
 }
 
 // persistEbookMetadata writes the ebook metadata keys onto the knowledge row.
@@ -215,6 +282,7 @@ func (s *knowledgeService) recordEbookError(
 	delete(meta, ebookMetaGeneratedAt)
 	delete(meta, ebookMetaPageCount)
 	delete(meta, ebookMetaPageBased)
+	delete(meta, pageTextsMetaPath)
 	s.persistEbookMetadata(ctx, tenantID, knowledge, meta)
 }
 
