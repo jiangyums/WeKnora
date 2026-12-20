@@ -107,6 +107,14 @@ docker-compose.override.yml.bak-*
   go version   # go version go1.27.4 linux/amd64
   ```
 - 还有：`GOPATH=/root/go`、模块缓存 `/root/go/pkg/mod`、构建缓存 `/root/.cache/go-build`，以及 `golang:1.26-bookworm` 镜像可备用。
+- **需要 `libsqlite3-dev`（CGO）**：`sqlite-vec` 的 cgo 绑定会 `#include "sqlite3.h"`，缺失时报
+  `fatal error: sqlite3.h: No such file or directory`。`internal/database/sqlite_pool.go` 不带 build tag，
+  所以 `go build ./...` 和 `make build-prod` 都会命中；上游 `docker/Dockerfile.app` 由 builder 阶段
+  `apt-get install -y libsqlite3-dev` 提供。222 已安装（2026-12-20 补齐，提供 `/usr/include/sqlite3.h`）；
+  全新环境或重装需自行补：
+  ```bash
+  apt-get install -y libsqlite3-dev
+  ```
 - `/usr/local/go` 同时被 RAGFlow 构建使用，**不要删除/降级**。
 
 ### 3.2 构建后端
