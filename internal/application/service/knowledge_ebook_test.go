@@ -1,6 +1,7 @@
 package service
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/Tencent/WeKnora/internal/sourceloc"
@@ -25,13 +26,13 @@ func TestSegmentPagesByLocator(t *testing.T) {
 	// Leading text before the first block joins page 1; the gap between the
 	// two blocks belongs to page 1 as well (碎块归前一页), and the trailing
 	// text after the last block joins page 2.
-	if !contains(pages[0].Markdown, "intro") || !contains(pages[0].Markdown, "page1 text") {
+	if !strings.Contains(pages[0].Markdown, "intro") || !strings.Contains(pages[0].Markdown, "page1 text") {
 		t.Errorf("page 1 markdown = %q", pages[0].Markdown)
 	}
-	if contains(pages[0].Markdown, "page2 text") {
+	if strings.Contains(pages[0].Markdown, "page2 text") {
 		t.Errorf("page 1 swallowed page 2 text: %q", pages[0].Markdown)
 	}
-	if !contains(pages[1].Markdown, "page2 text") || !contains(pages[1].Markdown, "tail") {
+	if !strings.Contains(pages[1].Markdown, "page2 text") || !strings.Contains(pages[1].Markdown, "tail") {
 		t.Errorf("page 2 markdown = %q", pages[1].Markdown)
 	}
 }
@@ -69,17 +70,4 @@ func TestSegmentPagesDegradesWithoutIndex(t *testing.T) {
 	if pages := segmentPagesByLocator(markdown, sourceloc.NewIndex(markdown, blocks)); len(pages) != 1 {
 		t.Errorf("non-pdf blocks must degrade to one page, got %+v", pages)
 	}
-}
-
-func contains(haystack, needle string) bool {
-	return len(needle) > 0 && len(haystack) >= len(needle) && indexOf(haystack, needle) >= 0
-}
-
-func indexOf(haystack, needle string) int {
-	for i := 0; i+len(needle) <= len(haystack); i++ {
-		if haystack[i:i+len(needle)] == needle {
-			return i
-		}
-	}
-	return -1
 }
