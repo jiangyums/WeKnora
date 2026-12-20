@@ -401,4 +401,8 @@ type KnowledgeRepository interface {
 	// aggregate a knowledge-base description: every enabled document that has
 	// finished parsing (completed or finalizing), without content columns.
 	ListKnowledgeProfileRows(ctx context.Context, tenantID uint64, kbID string) ([]*types.KnowledgeProfileRow, error)
+	// UpdateKnowledgeMetadata writes only the metadata column, so metadata-only
+	// state (e.g. the ebook artifact pointer) survives concurrent progress
+	// writes that never touch metadata.
+	UpdateKnowledgeMetadata(ctx context.Context, tenantID uint64, id string, metadata types.JSON) error
 }

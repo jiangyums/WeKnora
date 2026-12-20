@@ -649,6 +649,20 @@ func (r *knowledgeRepository) UpdateKnowledgeColumns(
 	return r.db.WithContext(ctx).Model(&types.Knowledge{}).Where("id = ?", id).Updates(values).Error
 }
 
+// UpdateKnowledgeMetadata writes only the metadata column, so metadata-only
+// state (the ebook artifact pointer) survives concurrent progress writes
+// that never touch metadata.
+func (r *knowledgeRepository) UpdateKnowledgeMetadata(
+	ctx context.Context,
+	tenantID uint64,
+	id string,
+	metadata types.JSON,
+) error {
+	return r.db.WithContext(ctx).Model(&types.Knowledge{}).
+		Where("id = ? AND tenant_id = ?", id, tenantID).
+		Update("metadata", metadata).Error
+}
+
 // UpdateActiveDeletingKnowledgeColumns only touches rows that are still visible
 // to normal queries and have not moved out of the transient deleting state.
 func (r *knowledgeRepository) UpdateActiveDeletingKnowledgeColumns(

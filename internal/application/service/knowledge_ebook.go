@@ -3,10 +3,10 @@ package service
 import (
 	"context"
 	"encoding/json"
-	"time"
 	"io"
 	"path"
 	"strings"
+	"time"
 
 	"github.com/Tencent/WeKnora/internal/infrastructure/docparser"
 	"github.com/Tencent/WeKnora/internal/logger"
@@ -39,7 +39,7 @@ func segmentPagesByLocator(markdown string, idx *sourceloc.Index) []docparser.EP
 	}
 	blocks := idx.Blocks()
 	if len(blocks) == 0 {
-		return []docparser.EPUBPage{{PageNumber: 1}}
+		return []docparser.EPUBPage{{PageNumber: 1, Markdown: markdown}}
 	}
 	runes := []rune(markdown)
 	texts := make(map[int]*strings.Builder)
@@ -128,6 +128,8 @@ func (s *knowledgeService) generateEbookArtifact(
 	sourceIndex *sourceloc.Index,
 	eff types.EffectiveProcessConfig,
 ) {
+	tenantID, _ := types.TenantIDFromContext(ctx)
+
 	fileType := knowledge.FileType
 	engine := eff.ChunkingConfig.ResolveParserEngine(fileType)
 	if engine != docparser.MinerUEngineName && engine != docparser.MinerUCloudEngineName {
@@ -145,16 +147,17 @@ func (s *knowledgeService) generateEbookArtifact(
 	epub, err := docparser.BuildEPUB(knowledge.Title, knowledge.ID, pages)
 	if err != nil {
 		logger.Warnf(ctx, "[ebook] build failed knowledge=%s: %v", knowledge.ID, err)
-		s.recordEbookError(ctx, knowledge, err)
+		s.recordEbookError(ctx, tenantID, knowledge, err)
 		return
 	}
 
-	tenantID, _ := types.TenantIDFromContext(ctx)
 	fileSvc := s.resolveFileService(ctx, kb)
-	savedPath, err := fileSvc.SaveBytes(ctx, epub, tenantID, ebookFileName(knowledge.FileName), true)
+	// temp=false: the artifact is a permanent downloadable product, not
+	// scratch space a cleanup pass may collect.
+	savedPath, err := fileSvc.SaveBytes(ctx, epub, tenantID, ebookFileName(knowledge.FileName), false)
 	if err != nil {
 		logger.Warnf(ctx, "[ebook] save failed knowledge=%s: %v", knowledge.ID, err)
-		s.recordEbookError(ctx, knowledge, err)
+		s.recordEbookError(ctx, tenantID, knowledge, err)
 		return
 	}
 
@@ -167,25 +170,30 @@ func (s *knowledgeService) generateEbookArtifact(
 	meta[ebookMetaPageCount] = len(pages)
 	meta[ebookMetaPageBased] = sourceIndex != nil
 	delete(meta, ebookMetaError)
-	s.persistEbookMetadata(ctx, knowledge, meta)
+	s.persistEbookMetadata(ctx, tenantID, knowledge, meta)
 
 	logger.Infof(ctx, "[ebook] generated knowledge=%s pages=%d path=%s",
 		knowledge.ID, len(pages), savedPath)
 }
 
 // persistEbookMetadata writes the ebook metadata keys onto the knowledge row.
-// Failures are logged: the artifact is already stored, so a lost metadata
-// write only degrades discoverability, not the artifact itself.
+// It updates the metadata column only: progress writers (SaveParseProgress)
+// never touch metadata, and a full-row save could revert concurrent progress,
+// so the artifact pointer must ride a column-scoped write. Failures are
+// logged: the artifact is already stored, so a lost metadata write only
+// degrades discoverability, not the artifact itself.
 func (s *knowledgeService) persistEbookMetadata(
-	ctx context.Context, knowledge *types.Knowledge, meta map[string]interface{},
+	ctx context.Context,
+	tenantID uint64,
+	knowledge *types.Knowledge,
+	meta map[string]interface{},
 ) {
 	payload, err := json.Marshal(meta)
 	if err != nil {
 		logger.Warnf(ctx, "[ebook] marshal metadata failed knowledge=%s: %v", knowledge.ID, err)
 		return
 	}
-	knowledge.Metadata = types.JSON(payload)
-	if err := s.updateKnowledgeUnlessSourceReplaced(ctx, knowledge); err != nil {
+	if err := s.repo.UpdateKnowledgeMetadata(ctx, tenantID, knowledge.ID, types.JSON(payload)); err != nil {
 		logger.Warnf(ctx, "[ebook] persist metadata failed knowledge=%s: %v", knowledge.ID, err)
 	}
 }
@@ -193,7 +201,10 @@ func (s *knowledgeService) persistEbookMetadata(
 // recordEbookError stores why no artifact exists. Any previously stored
 // path is dropped so download 404s instead of serving a stale book.
 func (s *knowledgeService) recordEbookError(
-	ctx context.Context, knowledge *types.Knowledge, cause error,
+	ctx context.Context,
+	tenantID uint64,
+	knowledge *types.Knowledge,
+	cause error,
 ) {
 	meta, err := knowledge.Metadata.Map()
 	if err != nil || meta == nil {
@@ -204,7 +215,7 @@ func (s *knowledgeService) recordEbookError(
 	delete(meta, ebookMetaGeneratedAt)
 	delete(meta, ebookMetaPageCount)
 	delete(meta, ebookMetaPageBased)
-	s.persistEbookMetadata(ctx, knowledge, meta)
+	s.persistEbookMetadata(ctx, tenantID, knowledge, meta)
 }
 
 // knowledgeEbookPath returns the stored EPUB artifact path, if this knowledge
