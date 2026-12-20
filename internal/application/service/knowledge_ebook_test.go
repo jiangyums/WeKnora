@@ -91,3 +91,24 @@ func TestPagesFromPageTexts(t *testing.T) {
 		t.Errorf("page numbers not preserved: %+v", pages)
 	}
 }
+
+func TestPagesToTextMarkers(t *testing.T) {
+	pages := []docparser.EPUBPage{
+		{PageNumber: 10, Markdown: "第十页正文" },
+		{PageNumber: 25, Markdown: "# 标题\\n\\n第二十五页" },
+	}
+	got := pagesToText(pages)
+	want := "【第 10 页】\\n\\n第十页正文\\n\\n【第 25 页】\\n\\n# 标题\\n\\n第二十五页\\n\\n"
+	if got != want {
+		t.Errorf("pagesToText = %q, want %q", got, want)
+	}
+	if n := strings.Count(got, "【第"); n != 2 {
+		t.Errorf("marker count = %d, want 2", n)
+	}
+}
+
+func TestEbookTxtFileName(t *testing.T) {
+	if got := ebookTxtFileName("书.pdf"); got != "书.txt" {
+		t.Errorf("ebookTxtFileName = %q, want 书.txt", got)
+	}
+}

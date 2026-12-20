@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"path"
 	"strings"
@@ -25,6 +26,7 @@ const (
 	ebookMetaPageBased   = "ebook_page_based"
 	ebookMetaError       = "ebook_error"
 	pageTextsMetaPath    = "page_texts_path"
+	ebookMetaTxtPath     = "ebook_txt_path"
 )
 
 // segmentPagesByLocator splits final Markdown into per-page segments using
@@ -195,11 +197,27 @@ func (s *knowledgeService) generateEbookArtifact(
 		return
 	}
 
+	// TXT twin: same parser-attributed pages in plain text with page markers,
+	// so cross-book exact-phrase search needs no extra tooling. Best-effort:
+	// the EPUB stays the primary artifact when the TXT write fails.
+	txtPath := ""
+	if txt := pagesToText(pages); txt != "" {
+		if saved, e := fileSvc.SaveBytes(ctx, []byte(txt), tenantID,
+			ebookTxtFileName(knowledge.FileName), false); e == nil {
+			txtPath = saved
+		} else {
+			logger.Warnf(ctx, "[ebook] save txt failed knowledge=%s: %v", knowledge.ID, e)
+		}
+	}
+
 	meta, err := knowledge.Metadata.Map()
 	if err != nil || meta == nil {
 		meta = map[string]interface{}{}
 	}
 	meta[ebookMetaFilePath] = savedPath
+	if txtPath != "" {
+		meta[ebookMetaTxtPath] = txtPath
+	}
 	meta[ebookMetaGeneratedAt] = time.Now().UTC().Format(time.RFC3339)
 	meta[ebookMetaPageCount] = len(pages)
 	meta[ebookMetaPageBased] = true
@@ -283,6 +301,7 @@ func (s *knowledgeService) recordEbookError(
 	delete(meta, ebookMetaPageCount)
 	delete(meta, ebookMetaPageBased)
 	delete(meta, pageTextsMetaPath)
+	delete(meta, ebookMetaTxtPath)
 	s.persistEbookMetadata(ctx, tenantID, knowledge, meta)
 }
 
@@ -319,6 +338,28 @@ func (s *knowledgeService) GetKnowledgeEbook(ctx context.Context, id string) (io
 		return nil, "", err
 	}
 	return file, ebookFileName(knowledge.FileName), nil
+}
+
+// pagesToText renders the EPUB pages as plain text with a page-marker line
+// before each page, so a folder of such TXTs is searchable across books
+// while still telling the reader which original page each passage is on.
+func pagesToText(pages []docparser.EPUBPage) string {
+	if len(pages) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, p := range pages {
+		b.WriteString(fmt.Sprintf("【第 %d 页】\n\n", p.PageNumber))
+		b.WriteString(p.Markdown)
+		b.WriteString("\n\n")
+	}
+	return b.String()
+}
+
+// ebookTxtFileName derives the TXT twin's name: the original file name
+// without its extension, plus .txt.
+func ebookTxtFileName(fileName string) string {
+	return strings.TrimSuffix(ebookFileName(fileName), ".epub") + ".txt"
 }
 
 // ebookFileName derives the download name: the original file name without
