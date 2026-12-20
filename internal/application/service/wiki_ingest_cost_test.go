@@ -27,8 +27,8 @@ func newMeteredWikiBatch(
 	s, db, store, m, ch := newWikiPageRetryBatch(t, rdb)
 	require.NoError(t, db.AutoMigrate(&types.TaskDeadLetter{}, &types.WikiIngestResult{},
 		&types.WikiPageContribution{},
-		&types.WikiIngestMapStep{}, &types.WikiIngestPlan{}, &types.WikiIngestPageProgress{}))
-		&types.WikiIngestStageCheckpoint{},
+		&types.WikiIngestMapStep{}, &types.WikiIngestPlan{}, &types.WikiIngestPageProgress{},
+		&types.WikiIngestStageCheckpoint{}))
 	require.NoError(t, db.Exec("PRAGMA foreign_keys=ON").Error)
 	require.NoError(t, db.Exec(housekeepingSpansDDL).Error)
 	s.progressRepo = s.pendingRepo.(interfaces.WikiIngestProgressRepository)
