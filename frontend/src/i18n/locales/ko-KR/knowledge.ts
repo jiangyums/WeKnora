@@ -90,6 +90,7 @@ export default {
       fileTypePpt: '프레젠테이션',
       fileTypeExcel: 'Excel 스프레드시트',
       xlsxFirstRowAsHeader: '첫 행을 각 행의 열 컨텍스트로 사용',
+      generateEbook: '원문 페이지 번호 순으로 구성된 텍스트 전용 EPUB 생성',
       fileTypeEbook: '전자책',
       fileTypeWebArchive: '웹 아카이브',
       fileTypeCsv: 'CSV 파일',

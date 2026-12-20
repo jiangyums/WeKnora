@@ -35,6 +35,16 @@ func NewIndex(markdown string, blocks []types.SourceBlock) *Index {
 	return &Index{runes: []rune(markdown), blocks: sorted, maxEnd: maxEnd}
 }
 
+// Blocks returns the indexed source blocks in Markdown order, so page
+// segmentation and other consumers can re-derive ranges without re-aligning.
+func (x *Index) Blocks() []types.SourceBlock {
+	if x == nil {
+		return nil
+	}
+	return append([]types.SourceBlock(nil), x.blocks...)
+}
+
+
 // Locators returns the locators of the blocks overlapping the rune range
 // [start, end), each quoting the overlapping text. Adjacent locators that
 // point at the same place (one page without a region, one slide, a run of

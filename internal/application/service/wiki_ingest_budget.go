@@ -14,7 +14,13 @@ import (
 
 // Includes the first execution. Neither a new trigger nor a reclaimed lease
 // refreshes this allowance. A manual resume starts a new bounded run.
-const wikiDocumentAttempts = 3
+//
+// Long documents need many passes under a rate-limited model pool; with the
+// content-addressed Map checkpoints each pass resumes rather than redoing the
+// whole Map, so a document converges by accumulating completed segments/batches
+// across attempts. The budget is the bound that stops a genuinely broken
+// document; a generous value lets a large document finish overnight.
+const wikiDocumentAttempts = 10
 
 // Keep a separate finite allowance for busy pages. The scheduled follow-up
 // waits another 30 seconds, but other workers can pick up a released claim.
@@ -138,6 +144,28 @@ func wikiStopReason(err error) string {
 		return "Model request failed. Check provider availability and configuration"
 	}
 	return ""
+}
+
+// wikiStopTerminal reports whether a wiki error is a terminal configuration or
+// content problem that retrying cannot fix, and therefore should archive the
+// document. Provider/transport/rate-limit failures are deliberately NOT
+// terminal: they are retried in place (bounded by wikiDocumentAttempts) so a
+// flaky model pool does not force a manual re-queue for every transient
+// failure. This also means a long document converges by accumulating completed
+// stages across retries instead of being archived after the first hiccup.
+func wikiStopTerminal(err error) bool {
+	switch {
+	case wikiAuthorizationDenied(err):
+		return true
+	case errors.Is(err, repository.ErrWikiPageConflict),
+		errors.Is(err, types.ErrWikiPageBudget),
+		errors.Is(err, ErrWikiWriteDroppedTableRows),
+		errors.Is(err, errWikiRewriteQuality),
+		errors.Is(err, errWikiPageRewriteTruncated),
+		errors.Is(err, errWikiInputLimit):
+		return true
+	}
+	return false
 }
 
 func (b *wikiProgressBatch) stop(id int64, reason string) {

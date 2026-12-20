@@ -491,7 +491,7 @@ func (s *Service) callConsolidationModel(
 	// model spends this whole budget on its own deliberation and returns
 	// nothing, which here would silently skip every merge.
 	thinking := false
-	response, err := chatModel.Chat(ctx, []chat.Message{
+	response, err := chatModel.Chat(types.WithLLMCallMetadata(ctx, "memory_consolidation", ""), []chat.Message{
 		{Role: "system", Content: consolidationSystemPrompt},
 		{Role: "user", Content: b.String()},
 	}, &chat.ChatOptions{

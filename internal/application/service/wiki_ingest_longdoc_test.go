@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -799,7 +798,7 @@ func TestWikiLongDocSummaryHierarchicalReduceAndConvergence(t *testing.T) {
 			},
 		}
 
-		out, rounds, err := svc.generateDocumentSummary(ctx, model, segments, "Chinese", "", batchCtx)
+		out, rounds, err := svc.generateDocumentSummary(ctx, model, segments, "Chinese", "", batchCtx, nil)
 		require.NoError(t, err)
 		assert.True(t, strings.HasPrefix(out, "SUMMARY:"))
 		assert.Equal(t, 2, rounds, "expected 1 intermediate condense round + 1 final merge")
@@ -835,7 +834,7 @@ func TestWikiLongDocSummaryHierarchicalReduceAndConvergence(t *testing.T) {
 			},
 		}
 
-		out, rounds, err := svc.generateDocumentSummary(ctx, model, segments, "Chinese", "", batchCtx)
+		out, rounds, err := svc.generateDocumentSummary(ctx, model, segments, "Chinese", "", batchCtx, nil)
 		require.NoError(t, err)
 		assert.Contains(t, out, "JUNE_TAIL_A")
 		assert.Contains(t, out, "JUNE_TAIL_B")
@@ -860,7 +859,7 @@ func TestWikiLongDocSummaryHierarchicalReduceAndConvergence(t *testing.T) {
 			},
 		}
 
-		out, rounds, err := svc.generateDocumentSummary(ctx, model, segments, "Chinese", "", batchCtx)
+		out, rounds, err := svc.generateDocumentSummary(ctx, model, segments, "Chinese", "", batchCtx, nil)
 		require.NoError(t, err)
 		assert.True(t, strings.HasPrefix(out, "SUMMARY:"))
 		assert.LessOrEqual(t, rounds, maxSummaryReduceRounds+1)
@@ -953,14 +952,16 @@ func TestWikiLongDocContextCancellation(t *testing.T) {
 //  1. Any failing summary segment or merge must fail the document.
 //  2. Auth / stopped errors in Pass 0 must abort immediately (no legacy fallback).
 //  3. Isolated Pass 0 JSON parse error with surviving candidates keeps citation pass.
-//  4. Partial Pass 0 JSON parse failure leaving zero candidates falls back to legacy.
+//  4. A partial Pass 0 failure drops only the failed segments (segment isolation)
+//     and does NOT abort to the legacy pass.
 //  5. Cross-type same-title items collapse into one unique SlugUpdate.
-//  6. Total Pass 0 failure runs segmented legacy covering tail & merging Details
-//     even across alternate slugs, while a single legacy parse failure aborts.
+//  6. Only when EVERY Pass 0 segment fails does the document abort to the
+//     segmented legacy pass; that pass fails the document only if all of its
+//     segments fail too.
 func TestWikiLongDocFailureAndFallbackContracts(t *testing.T) {
 	longText := strings.Repeat("第一部分核心业务指标说明。\n", 2600) +
 		"\n" + strings.Repeat("第二部分核心系统架构细节。\n", 2600) +
-		"\nTAIL_MARKER_END_ENTITY\n"
+		"\nTAIL_MARKER_END_ENTITY\n尾段模块 首段补抽实体\n"
 	require.Greater(t, utf8.RuneCountInString(longText), maxContentForWiki*2)
 
 	newSvc := func(t *testing.T) *wikiIngestService {
@@ -1160,9 +1161,8 @@ func TestWikiLongDocFailureAndFallbackContracts(t *testing.T) {
 		assert.True(t, foundSlugs["entity/tail-mod"], "healthy segment entity must be preserved")
 	})
 
-	t.Run("pass0 partial parse failure whose segment fallback also fails aborts to legacy", func(t *testing.T) {
+	t.Run("partial pass0 failure drops only the failed segment without legacy abort", func(t *testing.T) {
 		svc := newSvc(t)
-		var legacyCalls atomic.Int32
 		model := &longDocChatModel{
 			handler: func(_ context.Context, purpose, prompt string) (string, error) {
 				switch purpose {
@@ -1172,16 +1172,10 @@ func TestWikiLongDocFailureAndFallbackContracts(t *testing.T) {
 					}
 					return "MALFORMED JSON", nil
 				case "wiki_knowledge_extract":
-					// Fail the first targeted segment fallback call, then succeed on
-					// the full legacy fallback pass.
-					if legacyCalls.Add(1) == 1 {
-						return "STILL BROKEN", nil
-					}
-					if strings.Contains(prompt, "TAIL_MARKER_END_ENTITY") {
-						return `{"entities":[{"name":"恢复实体","slug":"entity/recovered","aliases":[],` +
-							`"description":"由Legacy补回","details":"尾段事实"}],"concepts":[]}`, nil
-					}
-					return `{"entities":[],"concepts":[]}`, nil
+					// The segment fallback fails too, so the failed segments
+					// stay unresolved. The healthy Part 1 still resolves, so
+					// the document must NOT abort to the legacy pass.
+					return "STILL BROKEN", nil
 				case "wiki_summary_segment":
 					return "段摘要", nil
 				case "wiki_summary_merge":
@@ -1192,21 +1186,17 @@ func TestWikiLongDocFailureAndFallbackContracts(t *testing.T) {
 			},
 		}
 
-		res, updates, err := svc.mapOneDocument(
+		res, _, err := svc.mapOneDocument(
 			tenantTestCtx(1), model,
 			WikiIngestPayload{TenantID: 1, KnowledgeBaseID: "kb-row-guard"},
 			WikiPendingOp{KnowledgeID: "kn-fail", Op: WikiOpIngest},
 			svc.newWikiBatchContext("kb-row-guard", nil),
 		)
 		require.NoError(t, err)
-		assert.Equal(t, true, res.MapStats["pass0_fallback"])
-		found := false
-		for _, u := range updates {
-			if u.Slug == "entity/recovered" {
-				found = true
-			}
-		}
-		assert.True(t, found)
+		assert.Equal(t, false, res.MapStats["pass0_fallback"],
+			"a surviving segment means Pass 0 did not fall back to legacy")
+		assert.GreaterOrEqual(t, len(model.promptsFor("wiki_knowledge_extract")), 1,
+			"failed segments get one segment-fallback attempt each")
 	})
 
 	t.Run("transitive slug and normalized-title bridge collapses cleanly across segments", func(t *testing.T) {
@@ -1332,19 +1322,15 @@ func TestWikiLongDocFailureAndFallbackContracts(t *testing.T) {
 		assert.ElementsMatch(t, []string{"GW1", "GW2"}, coreGW.Item.Aliases)
 	})
 
-	t.Run("legacy fallback aborts on any segment parse failure", func(t *testing.T) {
+	t.Run("legacy fallback aborts only when every segment fails", func(t *testing.T) {
 		svc := newSvc(t)
 		model := &longDocChatModel{
 			handler: func(_ context.Context, purpose, prompt string) (string, error) {
 				switch purpose {
-				case "wiki_candidate_slug":
+				case "wiki_candidate_slug", "wiki_knowledge_extract":
+					// Every segment of both the primary and the legacy pass
+					// fails to parse: the document has no extraction at all.
 					return "BROKEN JSON", nil
-				case "wiki_knowledge_extract":
-					if strings.Contains(prompt, "Part 2 of") {
-						return "BROKEN LEGACY JSON", nil
-					}
-					return `{"entities":[{"name":"实体","slug":"entity/x","aliases":[],` +
-						`"description":"d","details":"d"}],"concepts":[]}`, nil
 				default:
 					return "", fmt.Errorf("unexpected purpose: %s", purpose)
 				}
@@ -1358,6 +1344,6 @@ func TestWikiLongDocFailureAndFallbackContracts(t *testing.T) {
 			svc.newWikiBatchContext("kb-row-guard", nil),
 		)
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "parse extraction JSON")
+		assert.Contains(t, err.Error(), "extraction failed for all")
 	})
 }

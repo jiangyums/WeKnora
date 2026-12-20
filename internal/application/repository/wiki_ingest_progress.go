@@ -934,6 +934,16 @@ func (r *taskPendingOpsRepository) settleWikiClaim(
 				return err
 			}
 		}
+		// 只在“成功终态”清理 Map 续跑缓存：reason 非空表示失败归档
+		// （FailWikiIngestClaim 也带 finalize=true），之后文档会用 /wiki/retry 复用
+		// 同一份文档缓存继续累积，在这里清掉就等于把跨失败累积彻底毁掉。
+		if shouldFinalize && reason == "" {
+			if err := tx.Where("tenant_id = ? AND knowledge_base_id = ? AND knowledge_id = ?",
+				claim.TenantID, claim.KnowledgeBaseID, claim.KnowledgeID).
+				Delete(&types.WikiIngestStageCheckpoint{}).Error; err != nil {
+				return err
+			}
+		}
 		result := tx.Where("id = ? AND claim_epoch = ?", claim.PendingOpID, claim.Epoch).Delete(&types.TaskPendingOp{})
 		if result.Error != nil {
 			return result.Error

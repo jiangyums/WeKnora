@@ -22,6 +22,10 @@ type pendingWikiScope struct {
 	ScopeID  string `gorm:"column:scope_id"`
 }
 
+// wikiStageCheckpointRetention bounds how long an uncompleted document's Map
+// checkpoints survive; only a successful finalize removes them sooner.
+const wikiStageCheckpointRetention = 7 * 24 * time.Hour
+
 // recoverPendingWikiTasks recreates one trigger per pending wiki queue lane.
 //
 // task_pending_ops is deliberately durable, but the trigger that wakes its
@@ -36,7 +40,7 @@ func recoverPendingWikiTasks(db *gorm.DB, task interfaces.TaskEnqueuer) {
 	ctx := context.Background()
 	// The outer parentheses matter: the cleanup below negates this whole
 	// predicate with NOT, and `NOT EXISTS(...) AND EXISTS(...)` would parse
-	// as `(NOT EXISTS(...)) AND EXISTS(...)` — silently matching nothing.
+	// as `(NOT EXISTS(...)) AND EXISTS(...)` 鈥?silently matching nothing.
 	const activeKnowledgeBase = `(EXISTS (
 		SELECT 1 FROM knowledge_bases kb
 		WHERE kb.id = task_pending_ops.scope_id
@@ -49,8 +53,7 @@ func recoverPendingWikiTasks(db *gorm.DB, task interfaces.TaskEnqueuer) {
 	))`
 	wikiTaskTypes := []string{types.TypeWikiIngest, types.TypeWikiFinalize}
 
-	// Durable rows for a deleted/missing KB — or a soft-deleted tenant —
-	// must not recreate ephemeral triggers at startup. Fail closed if this
+	// Durable rows for a deleted/missing KB 鈥?or a soft-deleted tenant 鈥?	// must not recreate ephemeral triggers at startup. Fail closed if this
 	// cleanup cannot be verified.
 	cleanup := db.WithContext(ctx).
 		Where("scope = ? AND task_type IN ?", types.TaskScopeKnowledgeBase, wikiTaskTypes).
@@ -64,6 +67,18 @@ func recoverPendingWikiTasks(db *gorm.DB, task interfaces.TaskEnqueuer) {
 		logger.Infof(ctx,
 			"[WikiRecovery] removed %d pending row(s) for deleted knowledge bases or tenants",
 			cleanup.RowsAffected)
+	}
+
+	// Bound the per-document Map checkpoints: a document that never completes
+	// (keeps failing / being dead-lettered and never retried) would otherwise
+	// leave its content-addressed cache rows forever. A successful finalize
+	// deletes them sooner; this age prune bounds the rest.
+	if pruned := db.WithContext(ctx).
+		Where("updated_at < ?", time.Now().UTC().Add(-wikiStageCheckpointRetention)).
+		Delete(&types.WikiIngestStageCheckpoint{}); pruned.Error != nil {
+		logger.Warnf(ctx, "[WikiRecovery] failed to prune stale stage checkpoints: %v", pruned.Error)
+	} else if pruned.RowsAffected > 0 {
+		logger.Infof(ctx, "[WikiRecovery] pruned %d stale stage checkpoint row(s)", pruned.RowsAffected)
 	}
 
 	var scopes []pendingWikiScope
@@ -96,7 +111,9 @@ func recoverPendingWikiTasks(db *gorm.DB, task interfaces.TaskEnqueuer) {
 		opts := []asynq.Option{
 			asynq.Queue(types.QueueWiki),
 			asynq.MaxRetry(10), // keep aligned with the wiki ingest retry policy
-			asynq.Timeout(service.WikiIngestTimeout()),
+			// Aligned with service wikiIngestTaskTimeout: a recovered ingest
+			// must not be killed mid-pass on a large document.
+			asynq.Timeout(4 * time.Hour),
 		}
 		if scope.TaskType == types.TypeWikiFinalize {
 			opts[2] = asynq.Timeout(30 * time.Minute)

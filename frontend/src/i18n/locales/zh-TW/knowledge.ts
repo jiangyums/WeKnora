@@ -90,6 +90,7 @@ export default {
       fileTypePpt: '簡報',
       fileTypeExcel: 'Excel 表格',
       xlsxFirstRowAsHeader: '將首行作為列標題，並保留在每行脈絡中',
+      generateEbook: '產生文字版電子書（依原文頁碼，不含圖片）',
       fileTypeEbook: '電子書',
       fileTypeWebArchive: '網頁歸檔',
       fileTypeCsv: 'CSV 檔案',

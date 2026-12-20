@@ -102,6 +102,12 @@ func (q *wikiEnqueueFailureTaskQueue) Enqueue(
 			q.extractChunkIDs = append(q.extractChunkIDs, payload.ChunkID)
 		}
 	}
+	if task.Type() == types.TypeChunkExtractBatch {
+		var payload types.ExtractChunkBatchPayload
+		if err := json.Unmarshal(task.Payload(), &payload); err == nil {
+			q.extractChunkIDs = append(q.extractChunkIDs, payload.ChunkIDs...)
+		}
+	}
 	return &asynq.TaskInfo{ID: "queued", Type: task.Type()}, nil
 }
 

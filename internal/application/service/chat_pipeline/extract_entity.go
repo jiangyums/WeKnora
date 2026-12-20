@@ -11,6 +11,7 @@ import (
 
 	"github.com/Tencent/WeKnora/internal/config"
 	"github.com/Tencent/WeKnora/internal/logger"
+	"github.com/Tencent/WeKnora/internal/models/api"
 	"github.com/Tencent/WeKnora/internal/models/chat"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
@@ -179,7 +180,14 @@ func NewExtractor(
 		chatOpt: &chat.ChatOptions{
 			Temperature: 0.3,
 			MaxTokens:   entityExtractionMaxTokens,
-			Thinking:    &think,
+			// Ask for the lowest graded reasoning level. Vendors whose
+			// thinking switches are all-or-nothing still honour Thinking:false
+			// below; for always-thinking models (e.g. z-ai/glm-5.3 on NVIDIA
+			// NIM, where reasoning_effort defaults to "max") ReasoningLow is
+			// the only way to stop the model from spending the whole output
+			// budget on reasoning_content and returning an empty content.
+			ReasoningEffort: api.ReasoningLow,
+			Thinking:        &think,
 		},
 	}
 }

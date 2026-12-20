@@ -22,8 +22,8 @@ func setupWikiRecovery(t *testing.T) (WikiRecoveryRepository, *gorm.DB) {
 	t.Helper()
 	db := setupTaskQueueTestDB(t)
 	require.NoError(t, db.AutoMigrate(
-		&types.WikiIngestResult{}, &types.WikiIngestMapStep{},
 		&types.WikiIngestPlan{}, &types.WikiIngestPageProgress{}))
+		&types.WikiIngestResult{}, &types.WikiIngestPlan{}, &types.WikiIngestPageProgress{}, &types.WikiIngestStageCheckpoint{}))
 	for _, ddl := range []string{
 		taskQueueKnowledgeBaseTestDDL, taskQueueKnowledgeTestDDL, spansTestDDL, wikiPagesTestDDL,
 		`ALTER TABLE knowledge_bases ADD COLUMN updated_at DATETIME`,
@@ -280,7 +280,7 @@ func TestWikiRecoveryPostgresConcurrent(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, db.AutoMigrate(
 		&types.Tenant{}, &types.KnowledgeBase{}, &types.Knowledge{}, &types.Chunk{},
-		&types.WikiIngestMapStep{}, &types.WikiIngestPlan{}, &types.WikiIngestPageProgress{}, &types.WikiIngestResult{},
+		&types.WikiIngestStageCheckpoint{},
 		&types.KnowledgeProcessingSpan{}, &types.TaskPendingOp{}, &types.TaskDeadLetter{},
 	))
 	require.NoError(t, db.Exec("INSERT INTO tenants(id) VALUES (1)").Error)

@@ -607,6 +607,26 @@ type WikiConfig struct {
 	// this knob trades a single KB's peak throughput for cross-KB fairness.
 	// Set it >= the wiki pool size to effectively disable the cap.
 	IngestMaxInflight int `yaml:"ingest_max_inflight" json:"ingest_max_inflight,omitempty"`
+
+	// SegmentParallel bounds concurrent long-document segment calls inside a
+	// single document's Map pass (Pass 0 candidate extraction). 0 falls back
+	// to the hard-coded default (maxLongDocSegmentConcurrency). Each parallel
+	// call consumes one background model-pool slot/key, so the effective
+	// ceiling is the number of usable pool slots.
+	SegmentParallel int `yaml:"segment_parallel" json:"segment_parallel,omitempty"`
+
+	// CitationParallel bounds concurrent chunk-citation batches for one
+	// document. 0 falls back to the hard-coded default
+	// (maxCitationBatchConcurrency). Citation classification is a single
+	// prompt call per batch, so this is also the LLM fan-out of that pass.
+	CitationParallel int `yaml:"citation_parallel" json:"citation_parallel,omitempty"`
+
+	// CitationBatchRunes bounds the rune size of one chunk-citation batch.
+	// Smaller batches shorten each call's output (the "which chunks support
+	// which candidate" JSON), which both speeds calls up and avoids provider
+	// output truncation. 0 falls back to the hard-coded default
+	// (maxRunesPerCitationBatch).
+	CitationBatchRunes int `yaml:"citation_batch_runes" json:"citation_batch_runes,omitempty"`
 }
 
 // IsAutoGenerateEnabled preserves automatic generation for configurations saved
@@ -650,6 +670,33 @@ func (c *WikiConfig) IngestMaxInflightOrDefault(fallback int) int {
 		return fallback
 	}
 	return c.IngestMaxInflight
+}
+
+// SegmentParallelOrDefault returns SegmentParallel when set, otherwise the
+// hard-coded fallback.
+func (c *WikiConfig) SegmentParallelOrDefault(fallback int) int {
+	if c == nil || c.SegmentParallel <= 0 {
+		return fallback
+	}
+	return c.SegmentParallel
+}
+
+// CitationParallelOrDefault returns CitationParallel when set, otherwise the
+// hard-coded fallback.
+func (c *WikiConfig) CitationParallelOrDefault(fallback int) int {
+	if c == nil || c.CitationParallel <= 0 {
+		return fallback
+	}
+	return c.CitationParallel
+}
+
+// CitationBatchRunesOrDefault returns CitationBatchRunes when set, otherwise
+// the hard-coded fallback.
+func (c *WikiConfig) CitationBatchRunesOrDefault(fallback int) int {
+	if c == nil || c.CitationBatchRunes <= 0 {
+		return fallback
+	}
+	return c.CitationBatchRunes
 }
 
 // Value implements the driver.Valuer interface

@@ -292,7 +292,18 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	must(container.Provide(service.NewKnowledgeTagService))
 	must(container.Provide(embedding.NewBatchEmbedder))
 	must(container.Provide(modelgov.New))
-	must(container.Provide(service.NewModelService))
+	must(container.Provide(func(
+		governance *modelgov.Service,
+		repo interfaces.ModelRepository,
+		kbRepo interfaces.KnowledgeBaseRepository,
+		agentRepo interfaces.CustomAgentRepository,
+		ollamaService *ollama.OllamaService,
+		pooler embedding.EmbedderPooler,
+		tenantService interfaces.TenantService,
+		rdb *redis.Client,
+	) interfaces.ModelService {
+		return service.NewModelServiceWithRedis(governance, repo, kbRepo, agentRepo, ollamaService, pooler, tenantService, rdb)
+	}))
 	must(container.Provide(service.NewDatasetService))
 	must(container.Provide(service.NewEvaluationService))
 	must(container.Provide(service.NewUserService))
@@ -312,7 +323,19 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	must(container.Provide(service.NewWeKnoraCloudService))
 
 	// Extract services - register individual extracters with names
-	must(container.Provide(service.NewChunkExtractService, dig.Name("chunkExtractor")))
+	must(container.Provide(func(
+		cfg *config.Config,
+		modelService interfaces.ModelService,
+		knowledgeBaseRepo interfaces.KnowledgeBaseRepository,
+		knowledgeRepo interfaces.KnowledgeRepository,
+		chunkRepo interfaces.ChunkRepository,
+		graphEngine interfaces.RetrieveGraphRepository,
+		spanTracker service.SpanTracker,
+		rdb *redis.Client,
+	) interfaces.ChunkExtractTaskHandler {
+		return service.NewChunkExtractService(cfg, modelService, knowledgeBaseRepo, knowledgeRepo,
+			chunkRepo, graphEngine, spanTracker, rdb)
+	}, dig.Name("chunkExtractor")))
 	must(container.Provide(service.NewDataTableSummaryService, dig.Name("dataTableSummary")))
 	must(container.Provide(service.NewImageMultimodalService, dig.Name("imageMultimodal")))
 	must(container.Provide(service.NewKnowledgePostProcessService, dig.Name("knowledgePostProcess")))

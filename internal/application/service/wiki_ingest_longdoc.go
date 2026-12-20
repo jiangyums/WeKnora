@@ -14,14 +14,17 @@ import (
 	"github.com/Tencent/WeKnora/internal/agent"
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/models/chat"
+	"github.com/Tencent/WeKnora/internal/types"
 	"golang.org/x/sync/errgroup"
 )
 
 const (
 	// maxLongDocSegmentConcurrency bounds parallel LLM calls across segments of
 	// a single long document so one oversized upload cannot monopolize the
-	// synthesis model (mirrors maxCitationBatchConcurrency).
-	maxLongDocSegmentConcurrency = 4
+	// synthesis model (mirrors maxCitationBatchConcurrency). Each parallel
+	// segment call lands on a distinct model-pool slot/key (one key = one
+	// in-flight call), so this is also the per-document worker count.
+	maxLongDocSegmentConcurrency = 8
 
 	// maxSummaryReduceRounds caps hierarchical reduction passes when segment
 	// summaries collectively exceed maxContentForWiki, preventing runaway loops
@@ -35,6 +38,17 @@ const (
 	// legacyMergedDetailsMaxRunes bounds combined fallback details across
 	// segments on the legacy extraction path (used only when Pass 0 fails).
 	legacyMergedDetailsMaxRunes = 2000
+
+	// Summary segment hardening. A truncated/empty segment summary is first
+	// retried (the model pool rotates slots, so a later attempt may land on a
+	// model with a larger completion budget); if it still fails, the segment is
+	// halved and each half summarized recursively (shorter input 鈫?shorter
+	// output that fits a small model). Only after both are exhausted does the
+	// segment fail 鈥?the whole document then fails, and no segment's content is
+	// silently dropped.
+	wikiSummarySegmentRetries = 2 // explicit re-calls after the initial attempt
+	wikiSummarySplitDepth     = 2 // how many times a failing segment may be halved
+	wikiSummarySplitMinRunes  = 512
 )
 
 // splitWikiContentSegments partitions full document text into ordered segments
@@ -245,7 +259,7 @@ func chooseSegmentCut(s string, maxBytes int) int {
 			continue
 		}
 		switch r {
-		case '。', '！', '？', '；':
+		case '銆?, '锛?, '锛?, '锛?:
 			return nextByte
 		case '.', '!', '?', ';':
 			if nextByte == len(s) || unicode.IsSpace(firstRuneOf(s[nextByte:])) {
@@ -427,7 +441,7 @@ func startsWithTableDataRow(s string) bool {
 // Pass 0 and legacy extraction prompts so multi-segment calls share stable text.
 func formatPreviousSlugs(oldPageSlugs map[string]bool) string {
 	if len(oldPageSlugs) == 0 {
-		return "(none — this is a new document)"
+		return "(none 鈥?this is a new document)"
 	}
 	slugs := make([]string, 0, len(oldPageSlugs))
 	for slug := range oldPageSlugs {
@@ -436,7 +450,7 @@ func formatPreviousSlugs(oldPageSlugs map[string]bool) string {
 		}
 	}
 	if len(slugs) == 0 {
-		return "(none — this is a new document)"
+		return "(none 鈥?this is a new document)"
 	}
 	sort.Strings(slugs)
 	var sb strings.Builder
@@ -459,54 +473,70 @@ func formatSegmentForExtraction(seg string, index, total int) string {
 // document segment and merges the resulting entities and concepts in segment
 // order. Single-segment documents run inline with zero goroutine overhead.
 //
-// Any LLM or context error aborts immediately (never masking auth/rate-limit
-// failures or cancellation). If a segment returns malformed JSON and a
-// fallbackOne callback is supplied (Pass 0), that specific segment is retried
-// with fallbackOne so healthy sibling segments keep chunk-cited extraction while
-// no segment is silently dropped; if the segment fallback also fails (or no
-// fallback is supplied), an error is returned.
+// Segment isolation: a segment whose LLM call or JSON parse fails is recorded
+// and, when a fallbackOne callback is supplied (Pass 0), retried with it; a
+// sibling segment's success is unaffected. The whole document only fails when
+// NO segment could be extracted. Before this, one provider error (a flaky pool
+// slot, a rate limit) aborted the errgroup and marked the entire document
+// failed, discarding every other segment's work and forcing a full re-run.
 func (s *wikiIngestService) extractCombinedAcrossSegments(
 	ctx context.Context,
 	segments []string,
 	oldPageSlugs map[string]bool,
 	combineDetails bool,
+	parallel int,
 	runOne func(ctx context.Context, segContent string) (string, error),
 	fallbackOne func(ctx context.Context, segContent string) (string, error),
 ) ([]extractedItem, []extractedItem, error) {
+	if parallel <= 0 {
+		parallel = maxLongDocSegmentConcurrency
+	}
 	if len(segments) == 0 {
 		return nil, nil, nil
 	}
 
 	if len(segments) == 1 {
-		raw, err := runOne(ctx, segments[0])
+		segContent := formatSegmentForExtraction(segments[0], 0, 1)
+		raw, err := runOne(ctx, segContent)
+		if err != nil && fallbackOne != nil {
+			logger.Warnf(ctx, "wiki ingest: extraction call failed, retrying with fallback: %v", err)
+			raw, err = fallbackOne(ctx, segContent)
+		}
 		if err != nil {
 			return nil, nil, err
 		}
 		var result combinedExtraction
 		cleaned := cleanLLMJSON(raw)
-		if err := json.Unmarshal([]byte(cleaned), &result); err != nil {
-			logger.Warnf(ctx, "wiki ingest: failed to parse extraction JSON: %v\nRaw: %s", err, cleaned)
-			return nil, nil, fmt.Errorf("parse extraction JSON: %w", err)
+		if jerr := json.Unmarshal([]byte(cleaned), &result); jerr != nil {
+			logger.Warnf(ctx, "wiki ingest: failed to parse extraction JSON: %v\nRaw: %s", jerr, cleaned)
+			return nil, nil, fmt.Errorf("parse extraction JSON: %w", jerr)
 		}
 		return result.Entities, result.Concepts, nil
 	}
 
 	perSeg := make([]combinedExtraction, len(segments))
-	parseErrs := make([]error, len(segments))
+	resolved := make([]bool, len(segments))
+	failErrs := make([]error, len(segments))
 
 	eg, ectx := errgroup.WithContext(ctx)
-	eg.SetLimit(maxLongDocSegmentConcurrency)
+	eg.SetLimit(parallel)
 
 	for i, seg := range segments {
 		idx := i
 		segContent := formatSegmentForExtraction(seg, i, len(segments))
 		eg.Go(func() error {
-			if err := ectx.Err(); err != nil {
-				return err
+			// Each goroutine records its own outcome instead of returning an
+			// error, so no segment failure cancels its siblings.
+			if cerr := ectx.Err(); cerr != nil {
+				failErrs[idx] = cerr
+				return nil
 			}
 			raw, err := runOne(ectx, segContent)
 			if err != nil {
-				return err
+				logger.Warnf(ectx, "wiki ingest: extraction segment %d/%d call failed: %v",
+					idx+1, len(segments), err)
+				failErrs[idx] = err
+				return nil
 			}
 			cleaned := cleanLLMJSON(raw)
 			var parsed combinedExtraction
@@ -514,13 +544,11 @@ func (s *wikiIngestService) extractCombinedAcrossSegments(
 				logger.Warnf(ectx,
 					"wiki ingest: extraction segment %d/%d JSON parse failed: %v\nRaw: %s",
 					idx+1, len(segments), jerr, cleaned)
-				if fallbackOne == nil {
-					return fmt.Errorf("parse extraction JSON (segment %d/%d): %w", idx+1, len(segments), jerr)
-				}
-				parseErrs[idx] = jerr
+				failErrs[idx] = jerr
 				return nil
 			}
 			perSeg[idx] = parsed
+			resolved[idx] = true
 			return nil
 		})
 	}
@@ -528,34 +556,37 @@ func (s *wikiIngestService) extractCombinedAcrossSegments(
 		return nil, nil, err
 	}
 
-	// Collect segments whose primary parse failed. If EVERY segment failed,
-	// return immediately so mapOneDocument switches cleanly to the legacy path
-	// without double-running fallback calls here.
 	var failedIdxs []int
-	for i, pe := range parseErrs {
-		if pe != nil {
+	for i := range segments {
+		if !resolved[i] {
 			failedIdxs = append(failedIdxs, i)
 		}
 	}
+	// Every segment unusable: do not silently publish an empty extraction.
 	if len(failedIdxs) == len(segments) {
-		return nil, nil, fmt.Errorf(
-			"parse extraction JSON (all %d segments failed): %w",
-			len(segments), parseErrs[failedIdxs[0]],
-		)
+		first := failErrs[failedIdxs[0]]
+		if first == nil {
+			first = fmt.Errorf("no extractable content")
+		}
+		return nil, nil, fmt.Errorf("extraction failed for all %d segments: %w", len(segments), first)
 	}
-	if len(failedIdxs) > 0 {
+	if len(failedIdxs) > 0 && fallbackOne != nil {
+		// Fallback retries are isolated too: a failure here just leaves that
+		// segment out of the merge instead of failing the document.
 		fg, fctx := errgroup.WithContext(ctx)
-		fg.SetLimit(maxLongDocSegmentConcurrency)
+		fg.SetLimit(parallel)
 		for _, failedIdx := range failedIdxs {
 			idx := failedIdx
 			segContent := formatSegmentForExtraction(segments[idx], idx, len(segments))
 			fg.Go(func() error {
-				if err := fctx.Err(); err != nil {
-					return err
+				if cerr := fctx.Err(); cerr != nil {
+					return nil
 				}
 				raw, err := fallbackOne(fctx, segContent)
 				if err != nil {
-					return err
+					logger.Warnf(fctx, "wiki ingest: segment %d/%d fallback failed: %v",
+						idx+1, len(segments), err)
+					return nil
 				}
 				cleaned := cleanLLMJSON(raw)
 				var parsed combinedExtraction
@@ -563,17 +594,43 @@ func (s *wikiIngestService) extractCombinedAcrossSegments(
 					logger.Warnf(fctx,
 						"wiki ingest: fallback extraction segment %d/%d JSON parse failed: %v\nRaw: %s",
 						idx+1, len(segments), jerr, cleaned)
-					return fmt.Errorf(
-						"parse fallback extraction JSON (segment %d/%d): %w",
-						idx+1, len(segments), jerr,
-					)
+					return nil
 				}
 				perSeg[idx] = parsed
+				resolved[idx] = true
 				return nil
 			})
 		}
-		if err := fg.Wait(); err != nil {
-			return nil, nil, err
+		// A fallback round that recovers at least one segment is progress; a
+		// round that recovers nothing because every primary segment failed
+		// leaves the document with no extraction at all.
+		_ = fg.Wait()
+		anyResolved := false
+		for i := range segments {
+			if resolved[i] {
+				anyResolved = true
+				break
+			}
+		}
+		if !anyResolved {
+			first := failErrs[failedIdxs[0]]
+			if first == nil {
+				first = fmt.Errorf("no extractable content")
+			}
+			return nil, nil, fmt.Errorf("extraction failed for all %d segments: %w", len(segments), first)
+		}
+	}
+	if len(failedIdxs) > 0 {
+		skipped := 0
+		for i := range segments {
+			if !resolved[i] {
+				skipped++
+			}
+		}
+		if skipped > 0 {
+			logger.Warnf(ctx,
+				"wiki ingest: extracted %d/%d segments; %d skipped after call/parse failures",
+				len(segments)-skipped, len(segments), skipped)
 		}
 	}
 
@@ -648,7 +705,7 @@ func mergeSegmentedExtractions(
 		switch {
 		case hasSlug && hasIdent && slugIdx != identIdx:
 			// Transitive bridge: item's slug matches one entry and its
-			// normalized title matches another — collapse both into the earlier
+			// normalized title matches another 鈥?collapse both into the earlier
 			// index so no duplicate survives.
 			keep, drop := slugIdx, identIdx
 			if drop < keep {
@@ -728,6 +785,7 @@ func (s *wikiIngestService) generateDocumentSummary(
 	segments []string,
 	lang, slugListing string,
 	batchCtx *WikiBatchContext,
+	cp *wikiStageCheckpoint,
 ) (string, int, error) {
 	if len(segments) == 0 {
 		return "", 0, errors.New("generate summary: empty document segments")
@@ -739,23 +797,20 @@ func (s *wikiIngestService) generateDocumentSummary(
 	}
 
 	if len(segments) == 1 {
-		res, err := s.generateWithTemplateResult(ctx, chatModel, agent.WikiSummaryPrompt, map[string]string{
+		content, err := s.generateSummaryCall(ctx, chatModel, agent.WikiSummaryPrompt, map[string]string{
 			"Content":            segments[0],
 			"Language":           lang,
 			"ExtractedSlugs":     slugListing,
 			"CustomInstructions": contentInstructions,
 			"InstructionScope":   "wiki_content",
-		})
+		}, types.WikiStageSummarySingle, "document summary", cp)
 		if err != nil {
 			return "", 0, err
 		}
-		if err := validateSummaryLLMResult("document summary", res); err != nil {
-			return "", 0, err
-		}
-		return res.Content, 0, nil
+		return content, 0, nil
 	}
 
-	parts, err := s.summarizeDocumentSegments(ctx, chatModel, segments, lang, slugListing, contentInstructions)
+	parts, err := s.summarizeDocumentSegments(ctx, chatModel, segments, lang, slugListing, contentInstructions, cp)
 	if err != nil {
 		return "", 0, err
 	}
@@ -776,8 +831,8 @@ func (s *wikiIngestService) generateDocumentSummary(
 				"wiki ingest: condensing oversized segment summaries before grouping (%d parts)",
 				len(parts))
 			parts, err = s.condenseOversizedSummaryParts(
-				ctx, chatModel, parts, budget/2-segmentWrapperOverhead,
-				lang, slugListing, contentInstructions,
+				ctx, chatModel, parts, maxContentForWiki/2-segmentWrapperOverhead,
+				lang, slugListing, contentInstructions, cp,
 			)
 			if err != nil {
 				return "", reduceRounds, err
@@ -797,7 +852,7 @@ func (s *wikiIngestService) generateDocumentSummary(
 			groupInputs[i] = formatSummarySegments(g)
 		}
 		parts, err = s.summarizeDocumentSegments(
-			ctx, chatModel, groupInputs, lang, slugListing, contentInstructions,
+			ctx, chatModel, groupInputs, lang, slugListing, contentInstructions, cp,
 		)
 		if err != nil {
 			return "", reduceRounds, err
@@ -805,22 +860,19 @@ func (s *wikiIngestService) generateDocumentSummary(
 		reduceRounds++
 	}
 
-	mergedInput := formatSummarySegmentsBounded(parts, budget)
-	finalRes, err := s.generateWithTemplateResult(ctx, chatModel, agent.WikiSummaryMergePrompt, map[string]string{
+	mergedInput := formatSummarySegmentsBounded(parts, maxContentForWiki)
+	final, err := s.generateSummaryCall(ctx, chatModel, agent.WikiSummaryMergePrompt, map[string]string{
 		"SegmentSummaries":   mergedInput,
 		"TotalParts":         strconv.Itoa(len(parts)),
 		"Language":           lang,
 		"ExtractedSlugs":     slugListing,
 		"CustomInstructions": contentInstructions,
 		"InstructionScope":   "wiki_content",
-	})
+	}, types.WikiStageSummaryMerge, "merged summary", cp)
 	if err != nil {
 		return "", reduceRounds + 1, err
 	}
-	if err := validateSummaryLLMResult("merged summary", finalRes); err != nil {
-		return "", reduceRounds + 1, err
-	}
-	return finalRes.Content, reduceRounds + 1, nil
+	return final, reduceRounds + 1, nil
 }
 
 func validateSummaryLLMResult(label string, res wikiTemplateResult) error {
@@ -851,6 +903,7 @@ func (s *wikiIngestService) condenseOversizedSummaryParts(
 	parts []string,
 	threshold int,
 	lang, slugListing, contentInstructions string,
+	cp *wikiStageCheckpoint,
 ) ([]string, error) {
 	out := append([]string(nil), parts...)
 	totalStr := strconv.Itoa(len(parts))
@@ -874,30 +927,23 @@ func (s *wikiIngestService) condenseOversizedSummaryParts(
 			subSegs := splitWikiContentSegments(body, budget)
 			if len(subSegs) > 1 {
 				subParts, err := s.summarizeDocumentSegments(
-					ectx, chatModel, subSegs, lang, slugListing, contentInstructions,
+					ectx, chatModel, subSegs, lang, slugListing, contentInstructions, cp,
 				)
 				if err != nil {
 					return err
 				}
 				body = formatSummarySegmentsBounded(subParts, budget)
 			}
-			res, err := s.generateWithTemplateResult(ectx, chatModel, agent.WikiSummarySegmentPrompt, map[string]string{
-				"Content":            body,
-				"PartIndex":          strconv.Itoa(idx + 1),
-				"TotalParts":         totalStr,
-				"Language":           lang,
-				"ExtractedSlugs":     slugListing,
-				"CustomInstructions": contentInstructions,
-				"InstructionScope":   "wiki_content",
-			})
+			// Reuse the hardened segment routine: retry, then split smaller, so
+			// a condense call that truncates is not fatal on the first try.
+			condensed, err := s.summarizeSegmentRobust(
+				ectx, chatModel, body, lang, slugListing, contentInstructions,
+				strconv.Itoa(idx+1), totalStr, wikiSummarySplitDepth, cp,
+			)
 			if err != nil {
 				return fmt.Errorf("condense segment %d/%d: %w", idx+1, len(parts), err)
 			}
-			label := fmt.Sprintf("condense segment %d/%d", idx+1, len(parts))
-			if err := validateSummaryLLMResult(label, res); err != nil {
-				return err
-			}
-			out[idx] = strings.TrimSpace(res.Content)
+			out[idx] = condensed
 			return nil
 		})
 	}
@@ -907,11 +953,119 @@ func (s *wikiIngestService) condenseOversizedSummaryParts(
 	return out, nil
 }
 
+// errSummaryBudget marks a summary call that completed but returned truncated or
+// empty output. Only these 鈥?an input-size/output-budget problem 鈥?are remedied
+// by retrying and then splitting the input smaller; hard provider errors are
+// surfaced as-is (the pool already retried their transient variants).
+var errSummaryBudget = errors.New("summary output incomplete")
+
+// generateSummaryCall runs one summary-template call, retrying only
+// output-budget failures. Those matter because truncation (finish_reason=length)
+// is a *successful* HTTP call, so neither the model pool's cross-slot retry nor
+// generateWithTemplateResult's transient retry ever fires for it; re-calling gives
+// the pool a chance to land on a slot with a larger completion budget. Hard call
+// errors are returned immediately. Cancellation is never retried. Only validated
+// output is cached, so a truncated attempt stays re-attemptable.
+func (s *wikiIngestService) generateSummaryCall(
+	ctx context.Context,
+	chatModel chat.Chat,
+	prompt string,
+	params map[string]string,
+	stage, label string,
+	cp *wikiStageCheckpoint,
+) (string, error) {
+	hash := wikiStageInputHash(prompt, params)
+	if raw, ok := cp.Get(stage, hash); ok {
+		return string(raw), nil
+	}
+	var lastErr error
+	for attempt := 0; attempt <= wikiSummarySegmentRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		res, err := s.generateWithTemplateResult(ctx, chatModel, prompt, params)
+		if err != nil {
+			// Already went through the pool's cross-slot retry and the
+			// transient-error retry inside generateWithTemplateResult.
+			return "", err
+		}
+		if verr := validateSummaryLLMResult(label, res); verr != nil {
+			lastErr = fmt.Errorf("%w: %w", errSummaryBudget, verr)
+			continue
+		}
+		content := strings.TrimSpace(res.Content)
+		cp.Save(stage, hash, []byte(content))
+		return content, nil
+	}
+	return "", lastErr
+}
+
+// summarizeSegmentRobust summarizes one segment, escalating before it gives up:
+//  1. retry the segment a few times (pool rotates slots);
+//  2. halve it and summarize each half (shorter input 鈫?shorter output that a
+//     small-output model can still complete), recursing up to wikiSummarySplitDepth;
+//  3. only then return the error, which fails the document.
+//
+// A segment's content is therefore never silently dropped: either it is summarized
+// (possibly in pieces) or the whole document fails and retries later. Successful
+// pieces (including halves) are cached, so a retry only re-does the failing part.
+func (s *wikiIngestService) summarizeSegmentRobust(
+	ctx context.Context,
+	chatModel chat.Chat,
+	content, lang, slugListing, contentInstructions string,
+	partIndex, totalParts string,
+	depth int,
+	cp *wikiStageCheckpoint,
+) (string, error) {
+	part, err := s.generateSummaryCall(ctx, chatModel, agent.WikiSummarySegmentPrompt, map[string]string{
+		"Content":            content,
+		"PartIndex":          partIndex,
+		"TotalParts":         totalParts,
+		"Language":           lang,
+		"ExtractedSlugs":     slugListing,
+		"CustomInstructions": contentInstructions,
+		"InstructionScope":   "wiki_content",
+	}, types.WikiStageSummarySegment, fmt.Sprintf("segment %s/%s", partIndex, totalParts), cp)
+	if err == nil {
+		return part, nil
+	}
+	// Cancellation and the last split level are terminal: fail rather than
+	// keep burning calls or shrinking forever. A hard provider error is not an
+	// input-size problem, so splitting smaller pieces would not help either.
+	if ctx.Err() != nil || depth <= 0 {
+		return "", err
+	}
+	if !errors.Is(err, errSummaryBudget) {
+		return "", err
+	}
+	if utf8.RuneCountInString(content) < wikiSummarySplitMinRunes {
+		return "", err
+	}
+	mid := byteOffsetAtRunes(content, utf8.RuneCountInString(content)/2)
+	if mid <= 0 || mid >= len(content) {
+		return "", err
+	}
+	logger.Infof(ctx, "wiki ingest: summary segment %s/%s failed (%v) 鈥?splitting and summarizing halves",
+		partIndex, totalParts, err)
+	left, errL := s.summarizeSegmentRobust(ctx, chatModel, content[:mid], lang, slugListing,
+		contentInstructions, partIndex+".1", totalParts, depth-1, cp)
+	if errL != nil {
+		return "", errL
+	}
+	right, errR := s.summarizeSegmentRobust(ctx, chatModel, content[mid:], lang, slugListing,
+		contentInstructions, partIndex+".2", totalParts, depth-1, cp)
+	if errR != nil {
+		return "", errR
+	}
+	return strings.TrimSpace(left + "\n\n" + right), nil
+}
+
 func (s *wikiIngestService) summarizeDocumentSegments(
 	ctx context.Context,
 	chatModel chat.Chat,
 	inputs []string,
 	lang, slugListing, contentInstructions string,
+	cp *wikiStageCheckpoint,
 ) ([]string, error) {
 	parts := make([]string, len(inputs))
 	totalStr := strconv.Itoa(len(inputs))
@@ -921,27 +1075,19 @@ func (s *wikiIngestService) summarizeDocumentSegments(
 
 	for i, seg := range inputs {
 		idx := i
-		segContent := seg
+		content := seg
 		eg.Go(func() error {
 			if err := ectx.Err(); err != nil {
 				return err
 			}
-			res, err := s.generateWithTemplateResult(ectx, chatModel, agent.WikiSummarySegmentPrompt, map[string]string{
-				"Content":            segContent,
-				"PartIndex":          strconv.Itoa(idx + 1),
-				"TotalParts":         totalStr,
-				"Language":           lang,
-				"ExtractedSlugs":     slugListing,
-				"CustomInstructions": contentInstructions,
-				"InstructionScope":   "wiki_content",
-			})
+			part, err := s.summarizeSegmentRobust(
+				ectx, chatModel, content, lang, slugListing, contentInstructions,
+				strconv.Itoa(idx+1), totalStr, wikiSummarySplitDepth, cp,
+			)
 			if err != nil {
 				return fmt.Errorf("segment %d/%d: %w", idx+1, len(inputs), err)
 			}
-			if err := validateSummaryLLMResult(fmt.Sprintf("segment %d/%d", idx+1, len(inputs)), res); err != nil {
-				return err
-			}
-			parts[idx] = strings.TrimSpace(res.Content)
+			parts[idx] = part
 			return nil
 		})
 	}

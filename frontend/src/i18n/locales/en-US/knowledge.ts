@@ -499,7 +499,10 @@ export default {
       duration: 'Duration',
       attempt: 'Attempt',
       tasks: 'Background tasks',
-      tasksValue: '{running} running · {failed} failed · {completed} done'
+      tasksValue: '{running} running · {failed} failed · {completed} done',
+      graphBackfill: 'Graph backfill',
+      graphBackfillValue: '{done}/{total} · running',
+      graphBackfillDone: '{done}/{total} · done'
     },
     refresh: 'Refresh now',
     copy: 'Copy',
@@ -1686,6 +1689,7 @@ export default {
       fileTypePpt: 'Presentations',
       fileTypeExcel: 'Excel Spreadsheets',
       xlsxFirstRowAsHeader: 'Use the first row as column context for every row',
+      generateEbook: 'Generate a text-only EPUB organized by original page number',
       fileTypeEbook: 'E-books',
       fileTypeWebArchive: 'Web Archives',
       fileTypeCsv: 'CSV Files',

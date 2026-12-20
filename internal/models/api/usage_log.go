@@ -33,6 +33,16 @@ func LogUsage(ctx context.Context, model string, u *types.TokenUsage) {
 // empty suffix, keeping their lines byte-identical to before.
 func usageAttribution(ctx context.Context) string {
 	var b strings.Builder
+	if slot, ok := types.ModelSlotFromContext(ctx); ok {
+		if slot.SlotID != "" {
+			b.WriteString(", model_slot=")
+			b.WriteString(slot.SlotID)
+		}
+		if slot.KeyFingerprint != "" {
+			b.WriteString(", key_fp=")
+			b.WriteString(slot.KeyFingerprint)
+		}
+	}
 	if sessionID, ok := types.SessionIDFromContext(ctx); ok && sessionID != "" {
 		b.WriteString(", session_id=")
 		b.WriteString(sessionID)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -21,6 +22,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"github.com/Tencent/WeKnora/internal/utils"
+	"github.com/redis/go-redis/v9"
 )
 
 // ErrModelNotFound is returned when a model cannot be found in the repository
@@ -35,6 +37,7 @@ type modelService struct {
 	ollamaService *ollama.OllamaService
 	pooler        embedding.EmbedderPooler
 	tenantService interfaces.TenantService
+	rdb           *redis.Client // optional, for key pool
 }
 
 // NewModelService creates a new model service instance
@@ -56,6 +59,22 @@ func NewModelService(governance *modelgov.Service, repo interfaces.ModelReposito
 	}
 }
 
+// NewModelServiceWithRedis creates a model service with a Redis client for the key pool.
+func NewModelServiceWithRedis(governance *modelgov.Service, repo interfaces.ModelRepository,
+	kbRepo interfaces.KnowledgeBaseRepository,
+	agentRepo interfaces.CustomAgentRepository,
+	ollamaService *ollama.OllamaService,
+	pooler embedding.EmbedderPooler,
+	tenantService interfaces.TenantService,
+	rdb *redis.Client,
+) interfaces.ModelService {
+	svc := NewModelService(governance, repo, kbRepo, agentRepo, ollamaService, pooler, tenantService)
+	if ms, ok := svc.(*modelService); ok {
+		ms.rdb = rdb
+	}
+	return svc
+}
+
 // decryptAppSecret 解密 AppSecret（如果为空或 cryptoSvc 为空则原样返回）
 func (s *modelService) decryptAppSecret(encrypted string) string {
 	if encrypted == "" {
@@ -67,6 +86,12 @@ func (s *modelService) decryptAppSecret(encrypted string) string {
 		}
 	}
 	return encrypted
+}
+
+// SetRedisClient 为 modelService 注入 Redis 客户端，用于 key pool 功能。
+// 在生产环境的容器初始化时调用，以便在模型处理中使用全局 key pool。
+func (s *modelService) SetRedisClient(rdb *redis.Client) {
+	s.rdb = rdb
 }
 
 // resolveWeKnoraCloudCredentials 为 WeKnoraCloud 厂商模型补全 AppID/AppSecret。
@@ -745,6 +770,15 @@ func (s *modelService) GetChatModel(ctx context.Context, modelId string) (chat.C
 
 	logger.Infof(ctx, "Getting chat model: %s, source: %s", model.Name, model.Source)
 
+	// Background workers draw from the workspace's chat model pool (all active
+	// KnowledgeQA models, one slot per key) instead of pinning every task to
+	// the requested model.
+	if s.useModelPool(ctx, tenantID) {
+		if pooled, ok := s.newModelPoolChat(ctx, tenantID, model); ok {
+			return pooled, nil
+		}
+	}
+
 	chatModel, err := s.rawChat(ctx, model)
 	if err != nil {
 		return nil, err
@@ -752,9 +786,16 @@ func (s *modelService) GetChatModel(ctx context.Context, modelId string) (chat.C
 	return s.governance.Chat(ctx, tenantID, model, chatModel, s.rawChat), nil
 }
 
-func (s *modelService) rawChat(ctx context.Context, model *types.Model) (chat.Chat, error) {
-	appID, appSecret := s.resolveWeKnoraCloudCredentials(ctx, &model.Parameters)
-	chatModel, err := chat.NewChat(chat.ConfigFromModel(model, appID, appSecret), s.ollamaService)
+// rawChatWithKey builds a raw chat client for one specific API key without
+// touching the single-model key pool. The caller's model value is not mutated.
+func (s *modelService) rawChatWithKey(ctx context.Context, model *types.Model, apiKey string) (chat.Chat, error) {
+	m := *model
+	params := model.Parameters
+	params.APIKey = apiKey
+	m.Parameters = params
+
+	appID, appSecret := s.resolveWeKnoraCloudCredentials(ctx, &m.Parameters)
+	chatModel, err := chat.NewChat(chat.ConfigFromModel(&m, appID, appSecret), s.ollamaService)
 	if err != nil {
 		logger.ErrorWithFields(ctx, err, map[string]interface{}{
 			"model_id":   model.ID,
@@ -762,7 +803,38 @@ func (s *modelService) rawChat(ctx context.Context, model *types.Model) (chat.Ch
 		})
 		return nil, err
 	}
+	return chatModel, nil
+}
 
+func (s *modelService) rawChat(ctx context.Context, model *types.Model) (chat.Chat, error) {
+	// 1) 若模型配置了 api_keys，从 key pool 获取一个可用的 key ID；
+	//    否则回退到单 key（APIKey）。pool 为空或全部分冷却时阻塞等待
+	//    （bounded wait），超时后回退到单 key。
+	var apiKey string
+	var poolIdx string // 构造时绑定的 key idx（空 = 未走池）
+	if s.rdb != nil && len(model.Parameters.APIKeys) > 0 {
+		_ = EnsureKeyPoolInitialized(ctx, s.rdb, model.ID, len(model.Parameters.APIKeys))
+		keyID := acquireKeyWithWait(ctx, s.rdb, model.ID)
+		logger.Infof(ctx, "[KeyPool] model=%s pool=%d acquired=%q", model.ID, len(model.Parameters.APIKeys), keyID)
+		if idx, ok := mapKeyIDToIndex(keyID); ok && idx < len(model.Parameters.APIKeys) {
+			apiKey = model.Parameters.APIKeys[idx]
+			poolIdx = strconv.Itoa(idx)
+		}
+	} else if s.rdb != nil {
+		logger.Infof(ctx, "[KeyPool] model=%s skipped: no api_keys (single-key fallback)", model.ID)
+	}
+	if apiKey == "" {
+		apiKey = model.Parameters.APIKey
+	}
+	chatModel, err := s.rawChatWithKey(ctx, model, apiKey)
+	if err != nil {
+		return nil, err
+	}
+
+	// 3) 走池的 client 包一层：调用命中 4xx/5xx 时该 key 单独指数退避
+	if poolIdx != "" && s.rdb != nil {
+		return &pooledChat{inner: chatModel, modelID: model.ID, rdb: s.rdb, idx: poolIdx}, nil
+	}
 	return chatModel, nil
 }
 

@@ -90,6 +90,7 @@ export default {
       fileTypePpt: '演示文稿',
       fileTypeExcel: 'Excel 表格',
       xlsxFirstRowAsHeader: '将首行作为列标题，并保留在每行上下文中',
+      generateEbook: '生成文字版电子书（按原文页码，不含图片）',
       fileTypeEbook: '电子书',
       fileTypeWebArchive: '网页归档',
       fileTypeCsv: 'CSV 文件',
@@ -1229,7 +1230,10 @@ export default {
       duration: '耗时',
       attempt: '尝试',
       tasks: '后台任务',
-      tasksValue: '运行中 {running} · 失败 {failed} · 已完成 {completed}'
+      tasksValue: '运行中 {running} · 失败 {failed} · 已完成 {completed}',
+      graphBackfill: '图谱补跑',
+      graphBackfillValue: '{done}/{total} · 运行中',
+      graphBackfillDone: '{done}/{total} · 完成'
     },
     refresh: '立即刷新',
     copy: '复制',

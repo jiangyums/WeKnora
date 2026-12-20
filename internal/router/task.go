@@ -42,7 +42,7 @@ type AsynqTaskParams struct {
 	KnowledgeBaseService interfaces.KnowledgeBaseService
 	TagService           interfaces.KnowledgeTagService
 	DataSourceService    interfaces.DataSourceService
-	ChunkExtractor       interfaces.TaskHandler `name:"chunkExtractor"`
+	ChunkExtractor       interfaces.ChunkExtractTaskHandler `name:"chunkExtractor"`
 	DataTableSummary     interfaces.TaskHandler `name:"dataTableSummary"`
 	ImageMultimodal      interfaces.TaskHandler `name:"imageMultimodal"`
 	KnowledgePostProcess interfaces.TaskHandler `name:"knowledgePostProcess"`
@@ -181,6 +181,14 @@ const wikiIngestRetryDelay = 15 * time.Second
 func asynqRetryDelayFunc(n int, e error, t *asynq.Task) time.Duration {
 	if errors.Is(e, service.ErrWikiIngestConcurrent) {
 		return wikiIngestRetryDelay
+	}
+	// Graph extraction tasks held back (or tripped) by the rate-limit gate
+	// carry how long the shared cooldown lasts; retry them after it rather
+	// than asynq's default 10s, 20s... schedule, which would wake thousands
+	// of tasks while the upstream model is still rejecting requests.
+	var gateErr *service.GraphRateLimitedError
+	if errors.As(e, &gateErr) && gateErr.RetryAfter > 0 {
+		return gateErr.RetryAfter
 	}
 	return asynq.DefaultRetryDelayFunc(n, e, t)
 }
@@ -381,6 +389,7 @@ func RunAsynqServer(params AsynqTaskParams) (*asynq.ServeMux, error) {
 
 	// Register extract handlers - router will dispatch to appropriate handler
 	mux.HandleFunc(types.TypeChunkExtract, params.ChunkExtractor.Handle)
+	mux.HandleFunc(types.TypeChunkExtractBatch, params.ChunkExtractor.ProcessChunkBatchExtract)
 	mux.HandleFunc(types.TypeDataTableSummary, params.DataTableSummary.Handle)
 
 	// Register document processing handler
@@ -411,6 +420,7 @@ func RunAsynqServer(params AsynqTaskParams) (*asynq.ServeMux, error) {
 	// Register knowledge list reparse handler
 	mux.HandleFunc(types.TypeKnowledgeListReparse, params.KnowledgeService.ProcessKnowledgeListReparse)
 	mux.HandleFunc(types.TypeKnowledgeListReembed, params.KnowledgeService.ProcessKnowledgeListReembed)
+	mux.HandleFunc(types.TypeKnowledgeListGraphBackfill, params.KnowledgeService.ProcessKnowledgeListGraphBackfill)
 
 	// Register index delete handler
 	mux.HandleFunc(types.TypeIndexDelete, params.TagService.ProcessIndexDelete)

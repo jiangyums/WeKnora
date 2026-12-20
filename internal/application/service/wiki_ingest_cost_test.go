@@ -26,8 +26,7 @@ func newMeteredWikiBatch(
 	t.Helper()
 	s, db, store, m, ch := newWikiPageRetryBatch(t, rdb)
 	require.NoError(t, db.AutoMigrate(&types.TaskDeadLetter{}, &types.WikiIngestResult{},
-		&types.WikiPageContribution{},
-		&types.WikiIngestMapStep{}, &types.WikiIngestPlan{}, &types.WikiIngestPageProgress{}))
+		&types.WikiIngestPlan{}, &types.WikiIngestPageProgress{}, &types.WikiIngestStageCheckpoint{}))
 	require.NoError(t, db.Exec("PRAGMA foreign_keys=ON").Error)
 	require.NoError(t, db.Exec(housekeepingSpansDDL).Error)
 	s.progressRepo = s.pendingRepo.(interfaces.WikiIngestProgressRepository)
@@ -38,7 +37,7 @@ func newMeteredWikiBatch(
 func TestWikiIngestCostBounds(t *testing.T) {
 	for _, mode := range []string{"lite", "redis"} {
 		expected := map[string]int{
-			"normal": 6, "once": 7, "conflict": 8, "handoff": 6, "table": 7, "long": 5, "checkpoint": 4, "auth": 1,
+			"normal": 6, "once": 7, "conflict": 8, "handoff": 6, "table": 7, "long": 4, "checkpoint": 4, "auth": 1,
 		}
 		for scenario, want := range expected {
 			t.Run(mode+"/"+scenario, func(t *testing.T) {
@@ -304,6 +303,7 @@ func TestWikiFinalizeDoesNotRepeatIndex(t *testing.T) {
 			&types.WikiIngestResult{},
 			&types.WikiIngestMapStep{}, &types.WikiIngestPlan{},
 			&types.WikiIngestPageProgress{},
+			&types.WikiIngestStageCheckpoint{},
 		),
 	)
 	s.progressRepo = s.pendingRepo.(interfaces.WikiIngestProgressRepository)
@@ -359,6 +359,7 @@ func TestWikiHousekeepingCannotResetPlanBudget(t *testing.T) {
 			&types.WikiIngestResult{},
 			&types.WikiIngestMapStep{}, &types.WikiIngestPlan{},
 			&types.WikiIngestPageProgress{},
+			&types.WikiIngestStageCheckpoint{},
 		),
 	)
 	s.progressRepo = s.pendingRepo.(interfaces.WikiIngestProgressRepository)
@@ -441,6 +442,7 @@ func TestWikiMissingModelCanBeRecovered(t *testing.T) {
 			&types.WikiIngestResult{},
 			&types.WikiIngestMapStep{}, &types.WikiIngestPlan{},
 			&types.WikiIngestPageProgress{},
+			&types.WikiIngestStageCheckpoint{},
 		),
 	)
 	require.NoError(t, db.Exec(housekeepingSpansDDL).Error)

@@ -26,8 +26,7 @@ import (
 
 const wikiIngestProgressTestKB = "kb-progress"
 
-// wikiIngestProgressDB 只使用临时 SQLite 或显式传入的测试 PG；每个用例独占 schema。
-func wikiIngestProgressDB(t *testing.T, dialect string) *gorm.DB {
+// wikiIngestProgressDB 鍙娇鐢ㄤ复鏃?SQLite 鎴栨樉寮忎紶鍏ョ殑娴嬭瘯 PG锛涙瘡涓敤渚嬬嫭鍗?schema銆?func wikiIngestProgressDB(t *testing.T, dialect string) *gorm.DB {
 	t.Helper()
 	config := &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)}
 	var db *gorm.DB
@@ -68,13 +67,11 @@ func wikiIngestProgressDB(t *testing.T, dialect string) *gorm.DB {
 	}
 	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
 	require.NoError(t, db.AutoMigrate(
-		&types.TaskPendingOp{}, &types.WikiPageContribution{},
-		&types.WikiIngestMapStep{}, &types.WikiIngestPlan{}, &types.WikiIngestPageProgress{},
+		&types.TaskPendingOp{}, &types.WikiIngestPlan{}, &types.WikiIngestPageProgress{}, &types.WikiIngestStageCheckpoint{},
 		&types.WikiIngestResult{}, &types.TaskDeadLetter{},
 		&types.WikiPage{}, &types.WikiPageRevision{}, &types.WikiFolder{},
 	))
-	// 保留真实仓储查询的归属、软删除及结算列，夹具没有公司数据和模型供应商配置。
-	for _, ddl := range []string{
+	// 淇濈暀鐪熷疄浠撳偍鏌ヨ鐨勫綊灞炪€佽蒋鍒犻櫎鍙婄粨绠楀垪锛屽す鍏锋病鏈夊叕鍙告暟鎹拰妯″瀷渚涘簲鍟嗛厤缃€?	for _, ddl := range []string{
 		"CREATE TABLE tenants (id BIGINT PRIMARY KEY, deleted_at TIMESTAMP)",
 		"CREATE TABLE knowledge_processing_spans (id VARCHAR(64) PRIMARY KEY, " +
 			"knowledge_id VARCHAR(128), attempt INTEGER)",
@@ -104,8 +101,7 @@ func forWikiIngestProgressDBs(t *testing.T, run func(*testing.T, *gorm.DB)) {
 	}
 }
 
-// wikiIngestProgressPages 只注入指定写入/收尾故障；正文和回执仍由真实仓储原子提交。
-type wikiIngestProgressPages struct {
+// wikiIngestProgressPages 鍙敞鍏ユ寚瀹氬啓鍏?鏀跺熬鏁呴殰锛涙鏂囧拰鍥炴墽浠嶇敱鐪熷疄浠撳偍鍘熷瓙鎻愪氦銆?type wikiIngestProgressPages struct {
 	interfaces.WikiPageService
 	mu               sync.Mutex
 	createCalls      map[string]int
@@ -185,8 +181,7 @@ func (c *wikiIngestProgressChunks) ListChunksByKnowledgeIDAndTypes(
 	return c.wikiLookupEmptyChunks.ListChunksByKnowledgeIDAndTypes(ctx, tenantID, knowledgeID, kinds)
 }
 
-// newWikiIngestProgressService 每次都创建新的 service、锁和缓存，重启测试只复用数据库。
-func newWikiIngestProgressService(t *testing.T, db *gorm.DB) *wikiIngestService {
+// newWikiIngestProgressService 姣忔閮藉垱寤烘柊鐨?service銆侀攣鍜岀紦瀛橈紝閲嶅惎娴嬭瘯鍙鐢ㄦ暟鎹簱銆?func newWikiIngestProgressService(t *testing.T, db *gorm.DB) *wikiIngestService {
 	t.Helper()
 	queue := apprepo.NewTaskPendingOpsRepository(db)
 	progress, ok := queue.(interfaces.WikiIngestProgressRepository)
@@ -314,8 +309,7 @@ func TestWikiIngestProgressRestartRestoresFrozenPlan(t *testing.T) {
 		applyWikiIngestProgress(t, svc, batch, first.Slug, pending[first.Slug])
 		require.NoError(t, batch.release(context.Background()))
 
-		// 新 service 不继承旧缓存；传入不同的新 Map 结果也必须以首次持久计划为准。
-		restarted := newWikiIngestProgressService(t, db)
+		// 鏂?service 涓嶇户鎵挎棫缂撳瓨锛涗紶鍏ヤ笉鍚岀殑鏂?Map 缁撴灉涔熷繀椤讳互棣栨鎸佷箙璁″垝涓哄噯銆?		restarted := newWikiIngestProgressService(t, db)
 		again, _, resumed := claimWikiIngestProgress(t, restarted, 1)
 		require.True(t, resumed.restored(again[0]))
 		replaced := wikiIngestProgressUpdate("doc", "summary/unexpected")
@@ -406,7 +400,7 @@ func TestWikiIngestProgressAppliedRecoveryOnlyFinishesEffects(t *testing.T) {
 		restarted := newWikiIngestProgressService(t, db)
 		again, _, resumed := claimWikiIngestProgress(t, restarted, 1)
 		pending := prepareWikiIngestProgress(t, restarted, resumed, again)
-		require.Empty(t, pending, "已提交正文只补反链收尾，不能再次交给 reducer")
+		require.Empty(t, pending, "宸叉彁浜ゆ鏂囧彧琛ュ弽閾炬敹灏撅紝涓嶈兘鍐嶆浜ょ粰 reducer")
 		pages := restarted.wikiService.(*wikiIngestProgressPages)
 		require.Empty(t, pages.createCalls)
 		require.Empty(t, pages.updateCalls)
@@ -515,8 +509,7 @@ func TestWikiIngestProgressOldClaimCannotCommitOrSettle(t *testing.T) {
 				return true, "ingest", false, false, err
 			})
 		require.ErrorIs(t, err, types.ErrWikiProgressClaimLost)
-		// 失主结算允许幂等返回，但必须保留新领取及原文档计数。
-		require.NoError(t, old.settle(context.Background(), svc, ids))
+		// 澶变富缁撶畻鍏佽骞傜瓑杩斿洖锛屼絾蹇呴』淇濈暀鏂伴鍙栧強鍘熸枃妗ｈ鏁般€?		require.NoError(t, old.settle(context.Background(), svc, ids))
 		var row types.TaskPendingOp
 		require.NoError(t, db.First(&row, ids[0]).Error)
 		require.Equal(t, fresh.claims[current[0].dbID].Epoch, row.ClaimEpoch)
@@ -604,7 +597,7 @@ func TestWikiIngestProgressSettlementDoesNotDrainTwice(t *testing.T) {
 		}
 		var doc types.Knowledge
 		require.NoError(t, db.First(&doc, "id = ?", "doc").Error)
-		require.Equal(t, 1, doc.PendingSubtasksCount, "同一个队列槽只能释放一次")
+		require.Equal(t, 1, doc.PendingSubtasksCount, "鍚屼竴涓槦鍒楁Ы鍙兘閲婃斁涓€娆?)
 		require.Equal(t, types.ParseStatusFinalizing, doc.ParseStatus)
 		var count int64
 		require.NoError(t, db.Model(&types.WikiIngestPlan{}).Count(&count).Error)
@@ -644,9 +637,7 @@ func TestWikiIngestProgressConcurrentServicesClaimDisjointRows(t *testing.T) {
 	})
 }
 
-// TestProcessWikiIngestRestartsFromPersistedPageProgress 使用真实编排、队列和页面仓储。
-// Map 输出为合成摘要计划，仅验证服务与数据库连接重建后的恢复，不冒充进程强杀或模型端到端。
-func TestProcessWikiIngestRestartsFromPersistedPageProgress(t *testing.T) {
+// TestProcessWikiIngestRestartsFromPersistedPageProgress 浣跨敤鐪熷疄缂栨帓銆侀槦鍒楀拰椤甸潰浠撳偍銆?// Map 杈撳嚭涓哄悎鎴愭憳瑕佽鍒掞紝浠呴獙璇佹湇鍔′笌鏁版嵁搴撹繛鎺ラ噸寤哄悗鐨勬仮澶嶏紝涓嶅啋鍏呰繘绋嬪己鏉€鎴栨ā鍨嬬鍒扮銆?func TestProcessWikiIngestRestartsFromPersistedPageProgress(t *testing.T) {
 	forWikiIngestProgressDBs(t, func(t *testing.T, db *gorm.DB) {
 		seed := newWikiIngestProgressService(t, db)
 		enqueueWikiIngestProgressDoc(t, seed, db, "doc")
@@ -681,8 +672,7 @@ func TestProcessWikiIngestRestartsFromPersistedPageProgress(t *testing.T) {
 		saved, err := runner.wikiService.GetPageBySlug(context.Background(), wikiIngestProgressTestKB, first.Slug)
 		require.NoError(t, err)
 
-		// 关闭旧连接池后，用同一临时文件或随机 schema 新建连接；不复用上一轮内存状态。
-		var reopen gorm.Dialector
+		// 鍏抽棴鏃ц繛鎺ユ睜鍚庯紝鐢ㄥ悓涓€涓存椂鏂囦欢鎴栭殢鏈?schema 鏂板缓杩炴帴锛涗笉澶嶇敤涓婁竴杞唴瀛樼姸鎬併€?		var reopen gorm.Dialector
 		switch original := db.Dialector.(type) {
 		case *sqlite.Dialector:
 			reopen = sqlite.Open(original.DSN)
@@ -702,8 +692,7 @@ func TestProcessWikiIngestRestartsFromPersistedPageProgress(t *testing.T) {
 		if db.Name() == "sqlite" {
 			newSQL.SetMaxOpenConns(1)
 		}
-		// 后注册的清理先关闭新连接，原夹具随后关闭旧连接并删除 PG schema。
-		t.Cleanup(func() { require.NoError(t, newSQL.Close()) })
+		// 鍚庢敞鍐岀殑娓呯悊鍏堝叧闂柊杩炴帴锛屽師澶瑰叿闅忓悗鍏抽棴鏃ц繛鎺ュ苟鍒犻櫎 PG schema銆?		t.Cleanup(func() { require.NoError(t, newSQL.Close()) })
 		restarted := newWikiIngestProgressService(t, db)
 		require.NoError(t, restarted.ProcessWikiIngest(context.Background(), task))
 		count, err := restarted.pendingRepo.PendingCount(
@@ -732,14 +721,12 @@ func TestProcessWikiIngestRestartsFromPersistedPageProgress(t *testing.T) {
 
 		require.NoError(t, restarted.ProcessWikiIngest(context.Background(), task))
 		require.NoError(t, db.First(&doc, "id = ?", "doc").Error)
-		require.Equal(t, 1, doc.PendingSubtasksCount, "重复任务投递不能再次结算")
+		require.Equal(t, 1, doc.PendingSubtasksCount, "閲嶅浠诲姟鎶曢€掍笉鑳藉啀娆＄粨绠?)
 		require.Equal(t, 1, writes.createCalls[second.Slug])
 	})
 }
 
-// TestWikiIngestProgressGoneSourceDoesNotBlockHealthySibling 保证孤儿队列行不会反复占据同一批次。
-// 清理遗留任务只消费其队列，不扣已删除或已移库文档的其他子任务计数。
-func TestWikiIngestProgressGoneSourceDoesNotBlockHealthySibling(t *testing.T) {
+// TestWikiIngestProgressGoneSourceDoesNotBlockHealthySibling 淇濊瘉瀛ゅ効闃熷垪琛屼笉浼氬弽澶嶅崰鎹悓涓€鎵规銆?// 娓呯悊閬楃暀浠诲姟鍙秷璐瑰叾闃熷垪锛屼笉鎵ｅ凡鍒犻櫎鎴栧凡绉诲簱鏂囨。鐨勫叾浠栧瓙浠诲姟璁℃暟銆?func TestWikiIngestProgressGoneSourceDoesNotBlockHealthySibling(t *testing.T) {
 	for _, gone := range []string{"deleted", "moved"} {
 		t.Run(gone, func(t *testing.T) {
 			forWikiIngestProgressDBs(t, func(t *testing.T, db *gorm.DB) {
@@ -791,8 +778,7 @@ func TestWikiIngestProgressGoneSourceDoesNotBlockHealthySibling(t *testing.T) {
 	}
 }
 
-// TestProcessWikiIngestDoesNotPublishReplacementPage 防止旧页面回执按 slug 发布了重建后的新页面。
-func TestProcessWikiIngestDoesNotPublishReplacementPage(t *testing.T) {
+// TestProcessWikiIngestDoesNotPublishReplacementPage 闃叉鏃ч〉闈㈠洖鎵ф寜 slug 鍙戝竷浜嗛噸寤哄悗鐨勬柊椤甸潰銆?func TestProcessWikiIngestDoesNotPublishReplacementPage(t *testing.T) {
 	forWikiIngestProgressDBs(t, func(t *testing.T, db *gorm.DB) {
 		seed := newWikiIngestProgressService(t, db)
 		enqueueWikiIngestProgressDoc(t, seed, db, "doc")
@@ -809,8 +795,7 @@ func TestProcessWikiIngestDoesNotPublishReplacementPage(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, batch.release(context.Background()))
 
-		// 物理清理仅发生在夹具临时库，用来构造同 slug 被另一次操作重新创建的边界。
-		require.NoError(t, db.Unscoped().Delete(&types.WikiPage{}, "id = ?", original.ID).Error)
+		// 鐗╃悊娓呯悊浠呭彂鐢熷湪澶瑰叿涓存椂搴擄紝鐢ㄦ潵鏋勯€犲悓 slug 琚彟涓€娆℃搷浣滈噸鏂板垱寤虹殑杈圭晫銆?		require.NoError(t, db.Unscoped().Delete(&types.WikiPage{}, "id = ?", original.ID).Error)
 		replacement := wikiIngestProgressPage(update.Slug)
 		replacement.Title = "new independent draft"
 		replacement.Content = "new body must stay private until its own operation publishes it"
@@ -847,13 +832,11 @@ func TestProcessWikiIngestDoesNotPublishReplacementPage(t *testing.T) {
 			Where("task_type = ? AND op = ? AND dedup_key = ?",
 				wikiFinalizeTaskType, wikiFinalizeOpSlug, replacement.Slug).
 			Count(&newPageFinalize).Error)
-		require.Zero(t, newPageFinalize, "旧回执不能把新页加入本批 finalize")
+		require.Zero(t, newPageFinalize, "鏃у洖鎵т笉鑳芥妸鏂伴〉鍔犲叆鏈壒 finalize")
 	})
 }
 
-// TestWikiIngestProgressGoneDuplicateRowsAreDrained 覆盖去重只保留最后一条 op 的清理边界。
-// 源删除后的原清理未执行时，本批同文档的全部旧任务及计划仍必须一起清除。
-func TestWikiIngestProgressGoneDuplicateRowsAreDrained(t *testing.T) {
+// TestWikiIngestProgressGoneDuplicateRowsAreDrained 瑕嗙洊鍘婚噸鍙繚鐣欐渶鍚庝竴鏉?op 鐨勬竻鐞嗚竟鐣屻€?// 婧愬垹闄ゅ悗鐨勫師娓呯悊鏈墽琛屾椂锛屾湰鎵瑰悓鏂囨。鐨勫叏閮ㄦ棫浠诲姟鍙婅鍒掍粛蹇呴』涓€璧锋竻闄ゃ€?func TestWikiIngestProgressGoneDuplicateRowsAreDrained(t *testing.T) {
 	forWikiIngestProgressDBs(t, func(t *testing.T, db *gorm.DB) {
 		svc := newWikiIngestProgressService(t, db)
 		const duplicateCount = 3
@@ -861,8 +844,7 @@ func TestWikiIngestProgressGoneDuplicateRowsAreDrained(t *testing.T) {
 			enqueueWikiIngestProgressDoc(t, svc, db, "deleted-doc")
 		}
 
-		// 先为每条旧任务写入真实计划，再释放领取，模拟多次排队留下的持久状态。
-		ctx := context.Background()
+		// 鍏堜负姣忔潯鏃т换鍔″啓鍏ョ湡瀹炶鍒掞紝鍐嶉噴鏀鹃鍙栵紝妯℃嫙澶氭鎺掗槦鐣欎笅鐨勬寔涔呯姸鎬併€?		ctx := context.Background()
 		rows, err := svc.pendingRepo.ClaimBatch(ctx, wikiTaskType, wikiTaskScope,
 			wikiIngestProgressTestKB, duplicateCount, time.Now().Add(-time.Hour))
 		require.NoError(t, err)
@@ -898,7 +880,7 @@ func TestWikiIngestProgressGoneDuplicateRowsAreDrained(t *testing.T) {
 
 		var remaining int64
 		require.NoError(t, db.Model(&types.TaskPendingOp{}).Where("id IN ?", oldIDs).Count(&remaining).Error)
-		require.Zero(t, remaining, "不能只清理去重后的最后一条旧任务")
+		require.Zero(t, remaining, "涓嶈兘鍙竻鐞嗗幓閲嶅悗鐨勬渶鍚庝竴鏉℃棫浠诲姟")
 		require.NoError(t, db.Model(&types.WikiIngestPlan{}).
 			Where("pending_op_id IN ?", oldIDs).Count(&remaining).Error)
 		require.Zero(t, remaining)
@@ -907,13 +889,13 @@ func TestWikiIngestProgressGoneDuplicateRowsAreDrained(t *testing.T) {
 		require.Zero(t, remaining)
 		require.NoError(t, db.Model(&types.TaskPendingOp{}).
 			Where("scope_id = ? AND claimed_at IS NOT NULL", wikiIngestProgressTestKB).Count(&remaining).Error)
-		require.Zero(t, remaining, "不能遗留新领取等待失效窗口")
+		require.Zero(t, remaining, "涓嶈兘閬楃暀鏂伴鍙栫瓑寰呭け鏁堢獥鍙?)
 		count, err := svc.pendingRepo.PendingCount(ctx, wikiTaskType, wikiTaskScope, wikiIngestProgressTestKB)
 		require.NoError(t, err)
 		require.Zero(t, count)
 		var doc types.Knowledge
 		require.NoError(t, db.Unscoped().First(&doc, "id = ?", "deleted-doc").Error)
-		require.Equal(t, 2, doc.PendingSubtasksCount, "清理遗留队列不释放已删除源的其他子任务")
+		require.Equal(t, 2, doc.PendingSubtasksCount, "娓呯悊閬楃暀闃熷垪涓嶉噴鏀惧凡鍒犻櫎婧愮殑鍏朵粬瀛愪换鍔?)
 	})
 }
 

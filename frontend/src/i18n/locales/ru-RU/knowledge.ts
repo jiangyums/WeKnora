@@ -90,6 +90,7 @@ export default {
       fileTypePpt: 'Презентации',
       fileTypeExcel: 'Таблицы Excel',
       xlsxFirstRowAsHeader: 'Использовать первую строку как контекст столбцов',
+      generateEbook: 'Создавать текстовый EPUB по страницам оригинала',
       fileTypeEbook: 'Электронные книги',
       fileTypeWebArchive: 'Веб-архивы',
       fileTypeCsv: 'Файлы CSV',

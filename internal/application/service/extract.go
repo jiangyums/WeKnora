@@ -24,6 +24,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"github.com/google/uuid"
 	"github.com/hibiken/asynq"
+	"github.com/redis/go-redis/v9"
 )
 
 const (
@@ -193,6 +194,9 @@ type ChunkExtractService struct {
 	// parent attempt's postprocess stage so the trace viewer shows real
 	// per-chunk graph extraction time rather than the upstream's enqueue.
 	spanTracker SpanTracker
+	// rateGate is the Redis-backed circuit breaker shared by every graph
+	// extraction worker (see graph_rate_gate.go). Nil fails open.
+	rateGate *graphExtractGate
 }
 
 // NewChunkExtractService creates a new chunk extract service
@@ -204,7 +208,8 @@ func NewChunkExtractService(
 	chunkRepo interfaces.ChunkRepository,
 	graphEngine interfaces.RetrieveGraphRepository,
 	spanTracker SpanTracker,
-) interfaces.TaskHandler {
+	rdb *redis.Client,
+) *ChunkExtractService {
 	return &ChunkExtractService{
 		template:          config.ExtractManager.ExtractGraph,
 		modelService:      modelService,
@@ -213,6 +218,7 @@ func NewChunkExtractService(
 		chunkRepo:         chunkRepo,
 		graphEngine:       graphEngine,
 		spanTracker:       spanTracker,
+		rateGate:          newGraphExtractGate(rdb),
 	}
 }
 
@@ -370,6 +376,9 @@ func (s *ChunkExtractService) Handle(ctx context.Context, t *asynq.Task) error {
 		},
 	}
 	extractor := chatpipeline.NewExtractor(chatModel, template)
+	// Rate limiting is handled per model/key slot by the background model pool
+	// (1.5s cooldown per slot, exponential per-slot backoff on 4xx/5xx), so
+	// multiple models can extract concurrently instead of one global 1.5s gate.
 	graph, err := extractor.Extract(ctx, chunk.Content)
 	if errors.Is(err, chatpipeline.ErrModelDeclined) {
 		// The model answered in prose (e.g. declined a table-of-contents

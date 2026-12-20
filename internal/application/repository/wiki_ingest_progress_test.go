@@ -21,8 +21,7 @@ import (
 	"gorm.io/gorm/logger"
 )
 
-// wikiProgressTestDB 为每个场景创建隔离数据库/模式，不读取应用或公司的数据库配置。
-func wikiProgressTestDB(t *testing.T, dialect string) *gorm.DB {
+// wikiProgressTestDB 涓烘瘡涓満鏅垱寤洪殧绂绘暟鎹簱/妯″紡锛屼笉璇诲彇搴旂敤鎴栧叕鍙哥殑鏁版嵁搴撻厤缃€?func wikiProgressTestDB(t *testing.T, dialect string) *gorm.DB {
 	t.Helper()
 	config := &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)}
 	var db *gorm.DB
@@ -62,8 +61,7 @@ func wikiProgressTestDB(t *testing.T, dialect string) *gorm.DB {
 	}
 	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
 	require.NoError(t, db.AutoMigrate(
-		&types.TaskPendingOp{}, &types.WikiPageContribution{},
-		&types.WikiIngestMapStep{}, &types.WikiIngestPlan{}, &types.WikiIngestPageProgress{},
+		&types.WikiIngestStageCheckpoint{},
 		&types.WikiIngestResult{}, &types.TaskDeadLetter{},
 		&types.WikiPage{}, &types.WikiPageRevision{},
 	))
@@ -76,8 +74,7 @@ func wikiProgressTestDB(t *testing.T, dialect string) *gorm.DB {
 		require.NoError(t, readErr)
 		require.NoError(t, db.Exec(string(fence)).Error)
 	}
-	// 用最小归属表保留与真实查询一致的软删除字段；本夹具没有模型供应商或业务数据。
-	timestamp := "TIMESTAMP"
+	// 鐢ㄦ渶灏忓綊灞炶〃淇濈暀涓庣湡瀹炴煡璇竴鑷寸殑杞垹闄ゅ瓧娈碉紱鏈す鍏锋病鏈夋ā鍨嬩緵搴斿晢鎴栦笟鍔℃暟鎹€?	timestamp := "TIMESTAMP"
 	require.NoError(t, db.Exec("CREATE TABLE tenants (id BIGINT PRIMARY KEY, deleted_at "+timestamp+")").Error)
 	require.NoError(t, db.Exec("CREATE TABLE knowledge_bases (id VARCHAR(64) PRIMARY KEY, tenant_id "+
 		"BIGINT NOT NULL, deleted_at "+timestamp+")").Error)
@@ -92,8 +89,7 @@ func wikiProgressTestDB(t *testing.T, dialect string) *gorm.DB {
 	return db
 }
 
-// forWikiProgressDialects 对相同事务语义运行 SQLite 与显式启用的真实 PostgreSQL。
-func forWikiProgressDialects(t *testing.T, run func(*testing.T, *gorm.DB)) {
+// forWikiProgressDialects 瀵圭浉鍚屼簨鍔¤涔夎繍琛?SQLite 涓庢樉寮忓惎鐢ㄧ殑鐪熷疄 PostgreSQL銆?func forWikiProgressDialects(t *testing.T, run func(*testing.T, *gorm.DB)) {
 	t.Helper()
 	for _, dialect := range []string{"sqlite", "postgres"} {
 		t.Run(dialect, func(t *testing.T) { run(t, wikiProgressTestDB(t, dialect)) })
@@ -253,7 +249,7 @@ func TestWikiProgressReceiptFailureRollsBackPageAndRevision(t *testing.T) {
 					err = repo.UpdateMeta(ctx, page)
 				}
 				require.ErrorContains(t, err, "injected progress")
-				require.Equal(t, 1, page.Version, "事务失败不能把内存版本留在未提交值")
+				require.Equal(t, 1, page.Version, "浜嬪姟澶辫触涓嶈兘鎶婂唴瀛樼増鏈暀鍦ㄦ湭鎻愪氦鍊?)
 				var count int64
 				require.NoError(
 					t,
@@ -455,8 +451,7 @@ func TestWikiProgressDeletionCascadesAndFencesRebuild(t *testing.T) {
 			),
 			types.ErrWikiProgressClaimLost,
 		)
-		// 模拟重建再次排入同文档：新任务 ID 不得继承旧页面完成状态。
-		op := &types.TaskPendingOp{
+		// 妯℃嫙閲嶅缓鍐嶆鎺掑叆鍚屾枃妗ｏ細鏂颁换鍔?ID 涓嶅緱缁ф壙鏃ч〉闈㈠畬鎴愮姸鎬併€?		op := &types.TaskPendingOp{
 			TenantID: 1, TaskType: types.TypeWikiIngest, Scope: types.TaskScopeKnowledgeBase,
 			ScopeID: "kb", DedupKey: "doc", Op: "ingest", Payload: json.RawMessage(`{"attempt":4}`),
 		}
@@ -510,7 +505,7 @@ func TestWikiProgressSoftDeletedOwnersBlockCommit(t *testing.T) {
 				require.ErrorIs(t, err, types.ErrWikiProgressOwnerGone)
 				ok, err := progress.SettleWikiIngestClaim(context.Background(), claim, false, true)
 				require.NoError(t, err)
-				require.True(t, ok, "当前领取可以清理失效归属留下的旧任务")
+				require.True(t, ok, "褰撳墠棰嗗彇鍙互娓呯悊澶辨晥褰掑睘鐣欎笅鐨勬棫浠诲姟")
 				var count int
 				require.NoError(
 					t,
@@ -519,7 +514,7 @@ func TestWikiProgressSoftDeletedOwnersBlockCommit(t *testing.T) {
 						claim.KnowledgeID,
 					).Scan(&count).Error,
 				)
-				require.Equal(t, 2, count, "清理不能释放新一轮或已删除文档的计数")
+				require.Equal(t, 2, count, "娓呯悊涓嶈兘閲婃斁鏂颁竴杞垨宸插垹闄ゆ枃妗ｇ殑璁℃暟")
 				for _, model := range []interface{}{&types.WikiIngestPlan{}, &types.WikiIngestPageProgress{}} {
 					var retained int64
 					require.NoError(
@@ -570,7 +565,7 @@ func TestWikiProgressNoopAndSettlementAreIdempotent(t *testing.T) {
 			t,
 			db.Table("knowledges").Select("pending_subtasks_count").Where("id = ?", "doc").Scan(&count).Error,
 		)
-		require.Equal(t, 1, count, "重复消费不能再次释放同一个子任务计数")
+		require.Equal(t, 1, count, "閲嶅娑堣垂涓嶈兘鍐嶆閲婃斁鍚屼竴涓瓙浠诲姟璁℃暟")
 	})
 }
 
@@ -632,7 +627,7 @@ func TestWikiProgressSharedPageCommitsEveryContributionOnce(t *testing.T) {
 		)
 		state, err := wikiProgressRepo(t, db).LoadWikiIngestPlan(context.Background(), third)
 		require.NoError(t, err)
-		require.False(t, state.Pages[0].Applied, "部分已应用时，不能误标其余贡献")
+		require.False(t, state.Pages[0].Applied, "閮ㄥ垎宸插簲鐢ㄦ椂锛屼笉鑳借鏍囧叾浣欒础鐚?)
 	})
 }
 
@@ -727,7 +722,7 @@ func TestWikiProgressConcurrentPlanKeepsOneCompleteWinner(t *testing.T) {
 		require.Equal(t, a.state.Pages[0].Slug, b.state.Pages[0].Slug)
 		var payload map[string]string
 		require.NoError(t, json.Unmarshal(a.state.Plan.Payload, &payload))
-		require.Equal(t, "entity/"+payload["winner"], a.state.Pages[0].Slug, "计划与页面集合必须来自同一个 winner")
+		require.Equal(t, "entity/"+payload["winner"], a.state.Pages[0].Slug, "璁″垝涓庨〉闈㈤泦鍚堝繀椤绘潵鑷悓涓€涓?winner")
 	})
 }
 
@@ -756,7 +751,7 @@ func TestWikiProgressConcurrentSettlementReleasesOneSlot(t *testing.T) {
 		a, b := <-results, <-results
 		require.NoError(t, a.err)
 		require.NoError(t, b.err)
-		require.NotEqual(t, a.settled, b.settled, "只有一个消费者能消费同一任务")
+		require.NotEqual(t, a.settled, b.settled, "鍙湁涓€涓秷璐硅€呰兘娑堣垂鍚屼竴浠诲姟")
 		var count int
 		require.NoError(
 			t,
@@ -829,8 +824,7 @@ func TestWikiProgressReleasePreservesCompletedPages(t *testing.T) {
 
 func TestWikiProgressMigrationUpgradeDowngradeAndCascade(t *testing.T) {
 	forWikiProgressDialects(t, func(t *testing.T, db *gorm.DB) {
-		// 从真实旧结构升级，而不是用 AutoMigrate 替代发布迁移。
-		require.NoError(t, db.Exec("DROP TABLE wiki_ingest_page_progress").Error)
+		// 浠庣湡瀹炴棫缁撴瀯鍗囩骇锛岃€屼笉鏄敤 AutoMigrate 鏇夸唬鍙戝竷杩佺Щ銆?		require.NoError(t, db.Exec("DROP TABLE wiki_ingest_page_progress").Error)
 		require.NoError(t, db.Exec("DROP TABLE wiki_ingest_plans").Error)
 		require.NoError(t, db.Exec("ALTER TABLE task_pending_ops DROP COLUMN claim_epoch").Error)
 		dialect, name := "sqlite", "000054_wiki_ingest_progress"
@@ -856,8 +850,7 @@ func TestWikiProgressMigrationUpgradeDowngradeAndCascade(t *testing.T) {
 		require.True(t, db.Migrator().HasColumn(&types.TaskPendingOp{}, "claim_epoch"))
 		claim := seedWikiProgressClaim(t, db, "doc")
 		saveWikiProgressPlan(t, db, claim, "entity/a")
-		// 使用直接删除验证恢复/housekeeping 等绕过 repository 的清理同样级联。
-		require.NoError(t, db.Where("id = ?", claim.PendingOpID).Delete(&types.TaskPendingOp{}).Error)
+		// 浣跨敤鐩存帴鍒犻櫎楠岃瘉鎭㈠/housekeeping 绛夌粫杩?repository 鐨勬竻鐞嗗悓鏍风骇鑱斻€?		require.NoError(t, db.Where("id = ?", claim.PendingOpID).Delete(&types.TaskPendingOp{}).Error)
 		for _, model := range []interface{}{&types.WikiIngestPlan{}, &types.WikiIngestPageProgress{}} {
 			var count int64
 			require.NoError(t, db.Model(model).Count(&count).Error)
@@ -889,7 +882,7 @@ func TestWikiProgressEffectsMustFinishBeforeSettlement(t *testing.T) {
 		require.ErrorIs(t, err, types.ErrWikiProgressIncomplete)
 		require.False(t, ok)
 		require.NoError(t, progress.FinishWikiPageEffects(context.Background(), commit))
-		require.NoError(t, progress.FinishWikiPageEffects(context.Background(), commit), "完成回执可安全重放")
+		require.NoError(t, progress.FinishWikiPageEffects(context.Background(), commit), "瀹屾垚鍥炴墽鍙畨鍏ㄩ噸鏀?)
 		ok, err = progress.SettleWikiIngestClaim(context.Background(), claim, true, false)
 		require.NoError(t, err)
 		require.True(t, ok)
@@ -982,7 +975,7 @@ func TestWikiProgressMovedOwnerCanDiscardCurrentClaim(t *testing.T) {
 				claim.KnowledgeID,
 			).Scan(&count).Error,
 		)
-		require.Equal(t, 2, count, "原空间的旧任务不能扣迁移后文档的计数")
+		require.Equal(t, 2, count, "鍘熺┖闂寸殑鏃т换鍔′笉鑳芥墸杩佺Щ鍚庢枃妗ｇ殑璁℃暟")
 	})
 }
 
@@ -992,8 +985,7 @@ func TestWikiProgressStoppedOwnerBlocksRestoreAndDiscardsWithoutFinalizing(t *te
 			t.Run(status, func(t *testing.T) {
 				claim := seedWikiProgressClaim(t, db, "doc-"+status)
 				saveWikiProgressPlan(t, db, claim, "entity/"+status)
-				// 模拟状态已变更但队列 scrub 失败；计数使用新值，旧任务不得再释放。
-				require.NoError(t, db.Table("knowledges").Where("id = ?", claim.KnowledgeID).
+				// 妯℃嫙鐘舵€佸凡鍙樻洿浣嗛槦鍒?scrub 澶辫触锛涜鏁颁娇鐢ㄦ柊鍊硷紝鏃т换鍔′笉寰楀啀閲婃斁銆?				require.NoError(t, db.Table("knowledges").Where("id = ?", claim.KnowledgeID).
 					Updates(map[string]interface{}{"parse_status": status, "pending_subtasks_count": 7}).Error)
 				progress := wikiProgressRepo(t, db)
 				_, err := progress.LoadWikiIngestPlan(context.Background(), claim)
@@ -1048,7 +1040,7 @@ func TestWikiProgressOtherParseStatesRemainEligible(t *testing.T) {
 				db.Table("knowledges").Where("id = ?", claim.KnowledgeID).Update("parse_status", status).Error,
 			)
 			state, err := wikiProgressRepo(t, db).LoadWikiIngestPlan(context.Background(), claim)
-			require.NoError(t, err, "仅 cancelled/deleting 拒绝继续，其他状态保持既有语义")
+			require.NoError(t, err, "浠?cancelled/deleting 鎷掔粷缁х画锛屽叾浠栫姸鎬佷繚鎸佹棦鏈夎涔?)
 			require.Nil(t, state.Plan)
 		}
 	})
@@ -1081,8 +1073,7 @@ func TestWikiProgressSupersededSourceFencesOldPlanWithoutSuccessfulScrub(t *test
 		require.NoError(t, NewWikiPageRepository(db).Create(
 			types.WithWikiPageProgressCommit(context.Background(), &applied), wikiProgressPage(applied.Slug),
 		))
-		// 保留旧 op 模拟 scrub 失败，新解析的 span 和计数已经落库。
-		insertWikiProgressSourceAttempt(t, db, claim, 4)
+		// 淇濈暀鏃?op 妯℃嫙 scrub 澶辫触锛屾柊瑙ｆ瀽鐨?span 鍜岃鏁板凡缁忚惤搴撱€?		insertWikiProgressSourceAttempt(t, db, claim, 4)
 		require.NoError(t, db.Table("knowledges").Where("id = ?", claim.KnowledgeID).
 			Update("pending_subtasks_count", 7).Error)
 		_, err := progress.LoadWikiIngestPlan(context.Background(), claim)
@@ -1148,7 +1139,7 @@ func TestWikiProgressLegacyHistoryAndRetainedPlanSurviveSpanCleanup(t *testing.T
 		state, err = progress.LoadWikiIngestPlan(context.Background(), initialClaim)
 		require.NoError(t, err)
 		require.Zero(t, state.SourceAttempt)
-		require.Equal(t, 5, state.Plan.SourceAttempt, "恢复沿用计划代次，不能因 span 清理降低栅栏")
+		require.Equal(t, 5, state.Plan.SourceAttempt, "鎭㈠娌跨敤璁″垝浠ｆ锛屼笉鑳藉洜 span 娓呯悊闄嶄綆鏍呮爮")
 		claim.SourceAttempt = state.Plan.SourceAttempt
 		commit := wikiProgressCommit(claim, "entity/a")
 		require.NoError(t, NewWikiPageRepository(db).Create(
@@ -1171,8 +1162,7 @@ func TestWikiProgressPersistedPlanRejectsNewlyReboundAttempt(t *testing.T) {
 		claim.SourceAttempt = types.WikiSourceAttemptUnbound
 		_, err = progress.LoadWikiIngestPlan(context.Background(), claim)
 		require.ErrorIs(t, err, types.ErrWikiProgressOwnerGone)
-		// 即使调用方误把新代次绑定到旧 op，冻结计划自己的代次仍会拒绝覆盖。
-		claim.SourceAttempt = 6
+		// 鍗充娇璋冪敤鏂硅鎶婃柊浠ｆ缁戝畾鍒版棫 op锛屽喕缁撹鍒掕嚜宸辩殑浠ｆ浠嶄細鎷掔粷瑕嗙洊銆?		claim.SourceAttempt = 6
 		_, err = progress.SaveWikiIngestPlan(context.Background(), claim, json.RawMessage("{}"), nil)
 		require.ErrorIs(t, err, types.ErrWikiProgressOwnerGone)
 		commit := wikiProgressCommit(claim, "entity/a")
@@ -1214,8 +1204,7 @@ func TestWikiProgressSettlementRechecksAttemptBeforeReleasingCounter(t *testing.
 			insertWikiProgressSourceAttempt(t, db, claim, 4)
 			require.NoError(t, db.Table("knowledges").Where("id = ?", claim.KnowledgeID).
 				Update("pending_subtasks_count", 7).Error)
-			// 调用方仍传 finalize=true，模拟事务外检查之后才开始新解析。
-			ok, err := progress.SettleWikiIngestClaim(context.Background(), claim, true, discard)
+			// 璋冪敤鏂逛粛浼?finalize=true锛屾ā鎷熶簨鍔″妫€鏌ヤ箣鍚庢墠寮€濮嬫柊瑙ｆ瀽銆?			ok, err := progress.SettleWikiIngestClaim(context.Background(), claim, true, discard)
 			require.NoError(t, err)
 			require.True(t, ok)
 			var count int

@@ -91,6 +91,43 @@ type WikiIngestPageProgress struct {
 // TableName 指定小型页面回执的存储表。
 func (WikiIngestPageProgress) TableName() string { return "wiki_ingest_page_progress" }
 
+// Wiki Map 阶段缓存的 stage 标识。键为内容寻址的 (pending_op_id, stage, 输入哈希)。
+const (
+	// WikiStagePass0 是 Pass 0 段落候选抽取（WikiCandidateSlugPrompt）的输出缓存。
+	WikiStagePass0 = "pass0"
+	// WikiStagePass0Fallback 是 Pass 0 段落 legacy 回退抽取（WikiKnowledgeExtractPrompt）的输出缓存。
+	WikiStagePass0Fallback = "pass0fb"
+	// WikiStageCitation 是分块引用（WikiChunkCitationPrompt）逐批的输出缓存。
+	WikiStageCitation = "citation"
+	// WikiStageSummarySegment 是长文档逐段摘要（WikiSummarySegmentPrompt）的输出缓存，
+	// 含失败后拆分出的子段摘要。
+	WikiStageSummarySegment = "summary_seg"
+	// WikiStageSummarySingle 是单段文档整篇摘要（WikiSummaryPrompt）的输出缓存。
+	WikiStageSummarySingle = "summary_one"
+	// WikiStageSummaryMerge 是各段摘要合成整篇（WikiSummaryMergePrompt）的输出缓存。
+	WikiStageSummaryMerge = "summary_merge"
+)
+
+// WikiIngestStageCheckpoint 是 Map 内部单个阶段调用的内容寻址缓存行：以输入哈希
+// 为键保存该次 LLM 的原始输出。它只是缓存，不是权威——命中只跳过 LLM 调用，
+// 身份预留、目录规划与计划落库仍照常执行；源文档或影响 prompt 的配置变化会改变
+// 哈希，旧行不再命中，视为缺失重算。
+//
+// 键按「文档」（tenant + knowledge_base + knowledge_id）而非 pending_op_id：dead-letter
+// 恢复会新建一条 op 行，按 op 键的缓存会随旧行 cascade 丢失；按文档键则跨恢复复用。
+type WikiIngestStageCheckpoint struct {
+	TenantID        uint64          `gorm:"primaryKey"`
+	KnowledgeBaseID string          `gorm:"primaryKey;type:varchar(64)"`
+	KnowledgeID     string          `gorm:"primaryKey;type:varchar(128)"`
+	Stage           string          `gorm:"primaryKey;type:varchar(32)"`
+	InputHash       string          `gorm:"primaryKey;type:varchar(64)"`
+	Payload         json.RawMessage `gorm:"type:jsonb;not null"`
+	UpdatedAt       time.Time
+}
+
+// TableName 指定 Map 阶段缓存的存储表。
+func (WikiIngestStageCheckpoint) TableName() string { return "wiki_ingest_stage_checkpoints" }
+
 // WikiIngestPlanState 同时返回冻结的计划和小型回执；没有计划时 Plan 为 nil。
 type WikiIngestPlanState struct {
 	SourceAttempt int
