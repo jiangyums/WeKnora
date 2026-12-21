@@ -136,7 +136,23 @@ func TestWikiSummaryCallCheckpointsFlushPerUnit(t *testing.T) {
 	require.Zero(t, calls, "the cached unit must not reach the model again")
 }
 
-// Pass 0 extraction must be durable one segment at a time as well.
+// The checkpoint key is content-addressed over the whole call input, including
+// advisory context. Pass 0 carries the document's already-written slugs
+// (PreviousSlugs) in its params, so after Reduce writes pages the same segment
+// hashes to a different key: a re-ingest of an already-materialized document
+// cannot reuse its Pass 0 rows. This documents the current behaviour (and is the
+// test to update if the hash inputs are ever decoupled from the prompt inputs).
+func TestWikiStageInputHashChangesWithPreviousSlugs(t *testing.T) {
+	const prompt = "candidate slug prompt"
+	content := map[string]string{"Content": "同一段正文", "Language": "Chinese"}
+	withPrev := map[string]string{
+		"Content": "同一段正文", "Language": "Chinese",
+		"PreviousSlugs": "- entity/a\n- entity/b\n",
+	}
+	require.NotEqual(t, wikiStageInputHash(prompt, content), wikiStageInputHash(prompt, withPrev),
+		"adding previously-written slugs must change the checkpoint key")
+}
+
 func TestWikiPass0SegmentCheckpointsFlushPerSegment(t *testing.T) {
 	ctx := t.Context()
 	repo := &stageCheckpointFakeRepo{}
