@@ -24,6 +24,10 @@ type WikiIngestProgressRepository interface {
 		payload json.RawMessage,
 		slugs []string,
 	) (*types.WikiIngestPlanState, error)
+	// UpdateWikiIngestPlanPayload 在计划已落库后原子替换其 payload（例如目录规划
+	// 完成后的 folder 映射与完成标记），授权与 SaveWikiIngestPlan 相同：校验领取代次
+	// 与归属，且要求计划仍属于当前来源代次。
+	UpdateWikiIngestPlanPayload(ctx context.Context, claim types.WikiProgressClaim, payload json.RawMessage) error
 	// LoadWikiPageReceipt verifies the claim and reads just the requested page.
 	LoadWikiPageReceipt(context.Context, types.WikiProgressClaim, string) (types.WikiIngestPageProgress, error)
 	// CompleteWikiPageNoop 仅用于已确认无需写页面的成功分支，不用于模型失败或延后写入。

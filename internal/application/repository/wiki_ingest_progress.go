@@ -455,6 +455,42 @@ func (r *taskPendingOpsRepository) SaveWikiIngestPlan(
 	return state, err
 }
 
+// UpdateWikiIngestPlanPayload replaces the frozen plan's payload once it exists.
+// Taxonomy writes its folder mapping (and completion marker) through this; the
+// claim still authorizes the write, and the row must still belong to the same
+// document, attempt and source generation, so a stale delivery cannot rewrite
+// another generation's plan.
+func (r *taskPendingOpsRepository) UpdateWikiIngestPlanPayload(
+	ctx context.Context,
+	claim types.WikiProgressClaim,
+	payload json.RawMessage,
+) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if _, err := lockWikiProgressClaims(tx, []types.WikiProgressClaim{claim}, true); err != nil {
+			return err
+		}
+		var plan types.WikiIngestPlan
+		err := tx.
+			Select("pending_op_id", "tenant_id", "knowledge_base_id", "knowledge_id", "op", "attempt", "source_attempt").
+			Where("pending_op_id = ?", claim.PendingOpID).
+			Take(&plan).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return types.ErrWikiProgressPlanMissing
+		}
+		if err != nil {
+			return err
+		}
+		if plan.TenantID != claim.TenantID || plan.KnowledgeBaseID != claim.KnowledgeBaseID ||
+			plan.KnowledgeID != claim.KnowledgeID || plan.Op != claim.Op ||
+			plan.Attempt != claim.Attempt || plan.SourceAttempt != claim.SourceAttempt {
+			return types.ErrWikiProgressOwnerGone
+		}
+		return tx.Model(&types.WikiIngestPlan{}).
+			Where("pending_op_id = ?", claim.PendingOpID).
+			Update("payload", payload).Error
+	})
+}
+
 // lockWikiPageProgress 要求计划和指定页都存在；不能从一个迟到模型结果凭空创建进度。
 func lockWikiPageProgress(
 	tx *gorm.DB,

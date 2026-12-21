@@ -35,15 +35,19 @@ func TestWikiEarlyPlanPersistsSoTheNextDeliverySkipsMap(t *testing.T) {
 	require.NoError(t, db.Model(&types.WikiIngestPageProgress{}).Count(&receipts).Error)
 	require.Positive(t, receipts, "the frozen plan must carry its page receipts")
 
-	// Second delivery: the frozen plan lets the batch skip Map, so no extraction
-	// call may reach the model again.
+	// Second delivery: the frozen plan lets the batch skip Map AND the planner
+	// (the plan already carries its folder mapping), so neither extraction nor
+	// taxonomy may reach the model again.
 	extractions := m.count("wiki_candidate_slug")
+	taxonomy := m.count("wiki_taxonomy_plan")
 	m.respond = func(_ context.Context, purpose, _ string, _ int) (string, error) {
 		return wikiCostFixtureResponse(purpose, 2)
 	}
 	require.NoError(t, s.ProcessWikiIngest(ctx, task))
 	require.Equal(t, extractions, m.count("wiki_candidate_slug"),
 		"a frozen plan must let the next delivery skip Map")
+	require.Equal(t, taxonomy, m.count("wiki_taxonomy_plan"),
+		"a plan that already carries its mapping must skip the planner")
 
 	var result types.WikiIngestResult
 	require.NoError(t, db.First(&result).Error)

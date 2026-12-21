@@ -874,25 +874,33 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
 	}
 	// Directory suggestions are optional. Each chunk is checkpointed and gets its
 	// own call allowance, so a batch too large for one delivery accumulates
-	// planned folders across retries instead of restarting at chunk 1. While the
-	// planner still shares this delivery with Reduce, it is capped to a share of
-	// the remaining time: a stalled planner must never prevent the Map outputs
-	// already produced from being committed as pages. When every document in the
-	// batch already has a frozen plan (this round did no Map work), Taxonomy is
-	// the only stage before Reduce and may use the remaining budget up to its cap.
-	taxonomyDivisor := 3
-	if progress != nil && len(pendingOps) > 0 && !roundRanMap {
-		taxonomyDivisor = 1
+	// planned folders across retries instead of restarting at chunk 1. When a
+	// round ran no Map and every document's plan already carries its folder
+	// mapping, the whole pass is skipped: Reduce reads the mapping from the plan
+	// instead. Otherwise the planner shares this delivery with Reduce and is
+	// capped to a share of the remaining time, so a stalled planner can never
+	// prevent the Map outputs already produced from being committed as pages.
+	skipTaxonomy := progress != nil && !roundRanMap && progress.taxonomyDoneEverywhere(pendingOps)
+	if !skipTaxonomy {
+		taxonomyDivisor := 3
+		if progress != nil && len(pendingOps) > 0 && !roundRanMap {
+			taxonomyDivisor = 1
+		}
+		taxonomyCtx, stopTaxonomy := wikiPhaseContext(taxonomyCtx, wikiTaxonomyPhaseMax, taxonomyDivisor)
+		var taxonomyCp *wikiStageCheckpoint
+		if progress != nil {
+			taxonomyCp = progress.taxonomyCheckpoint(batchCtx, payload.KnowledgeID)
+		}
+		plan := s.planBatchTaxonomy(taxonomyCtx, chatModel, kb, slugUpdates, lang, taxonomyCp)
+		taxonomyCp.Flush()
+		stopTaxonomy()
+		batchCtx.PlannedFolderID = s.resolvePlannedFolders(ctx, kb, plan)
+		if progress != nil {
+			progress.persistPlannedTaxonomy(ctx, pendingOps, batchCtx.PlannedFolderID)
+		}
+	} else {
+		logger.Infof(ctx, "wiki ingest: directory plan already complete for KB %s; skipping taxonomy", payload.KnowledgeBaseID)
 	}
-	taxonomyCtx, stopTaxonomy := wikiPhaseContext(taxonomyCtx, wikiTaxonomyPhaseMax, taxonomyDivisor)
-	var taxonomyCp *wikiStageCheckpoint
-	if progress != nil {
-		taxonomyCp = progress.taxonomyCheckpoint(batchCtx, payload.KnowledgeID)
-	}
-	plan := s.planBatchTaxonomy(taxonomyCtx, chatModel, kb, slugUpdates, lang, taxonomyCp)
-	taxonomyCp.Flush()
-	stopTaxonomy()
-	batchCtx.PlannedFolderID = s.resolvePlannedFolders(ctx, kb, plan)
 
 	// 冻结新计划后合并恢复记录；已保存的成功页只补收尾，不再参与 Reduce。
 	var resumedPages []string

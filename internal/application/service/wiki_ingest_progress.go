@@ -27,6 +27,9 @@ type wikiDurablePlan struct {
 	Updates        []SlugUpdate
 	Folders        []string
 	PlannedFolders map[string]string
+	// TaxonomyDone 标记目录规划已把 folder 映射写回本计划。Map 被跳过的后续
+	// 轮次据此整体跳过规划，而不必再读一遍（已缓存的）chunk 检查点。
+	TaxonomyDone bool
 }
 
 type wikiDurableDocument struct {
@@ -386,11 +389,13 @@ func buildWikiPlanPayload(
 	docUpdates []SlugUpdate,
 	folders []string,
 	plannedFolders map[string]string,
+	taxonomyDone bool,
 ) (json.RawMessage, []string, error) {
 	plan := wikiDurablePlan{
 		Version:        wikiIngestPlanVersion,
 		Folders:        append([]string(nil), folders...),
 		PlannedFolders: make(map[string]string),
+		TaxonomyDone:   taxonomyDone,
 	}
 	if doc != nil {
 		plan.Document = &wikiDurableDocument{
@@ -485,7 +490,7 @@ func (b *wikiProgressBatch) persistMapStates(
 			continue
 		}
 		raw, slugs, err := buildWikiPlanPayload(
-			op.KnowledgeID, doc, docUpdates, foldersByKID[op.KnowledgeID], nil,
+			op.KnowledgeID, doc, docUpdates, foldersByKID[op.KnowledgeID], nil, false,
 		)
 		if err != nil {
 			logger.Warnf(ctx, "wiki ingest: could not build plan for %s: %v", op.KnowledgeID, err)
@@ -516,6 +521,73 @@ func (b *wikiProgressBatch) persistMapStates(
 	}
 }
 
+// taxonomyDoneEverywhere reports whether every ingest op in the batch already
+// carries a plan whose directory mapping was written back. When true (and this
+// round ran no Map), the planner can be skipped entirely instead of re-reading
+// its own cached chunks.
+func (b *wikiProgressBatch) taxonomyDoneEverywhere(ops []WikiPendingOp) bool {
+	if b == nil || len(ops) == 0 {
+		return false
+	}
+	for _, op := range ops {
+		if op.Op != WikiOpIngest {
+			return false
+		}
+		state := b.states[op.dbID]
+		if state == nil || state.Plan == nil {
+			return false
+		}
+		plan, err := decodeWikiDurablePlan(state)
+		if err != nil || !plan.TaxonomyDone {
+			return false
+		}
+	}
+	return true
+}
+
+// persistPlannedTaxonomy writes the directory planner's slug → folder mapping
+// back into each document's frozen plan and marks it done. A later round that
+// skips Map can then skip Taxonomy too: Reduce finds the mapping in the plan.
+// Failures are warnings only; prepare() still applies the in-memory mapping to
+// this round's pages, and a later round simply re-plans (its per-chunk cache
+// makes that cheap).
+func (b *wikiProgressBatch) persistPlannedTaxonomy(
+	ctx context.Context, ops []WikiPendingOp, planned map[string]string,
+) {
+	if b == nil || b.repo == nil || len(planned) == 0 {
+		return
+	}
+	for _, op := range ops {
+		if op.Op != WikiOpIngest {
+			continue
+		}
+		state := b.states[op.dbID]
+		if state == nil || state.Plan == nil {
+			continue
+		}
+		durable, err := decodeWikiDurablePlan(state)
+		if err != nil || durable.TaxonomyDone {
+			continue
+		}
+		for _, u := range durable.Updates {
+			if folder := planned[u.Slug]; folder != "" {
+				durable.PlannedFolders[u.Slug] = folder
+			}
+		}
+		durable.TaxonomyDone = true
+		raw, err := json.Marshal(durable)
+		if err != nil {
+			logger.Warnf(ctx, "wiki ingest: marshal planned folders for %s: %v", op.KnowledgeID, err)
+			continue
+		}
+		if err := b.repo.UpdateWikiIngestPlanPayload(ctx, b.claims[op.dbID], raw); err != nil {
+			logger.Warnf(ctx, "wiki ingest: persist planned folders for %s: %v", op.KnowledgeID, err)
+			continue
+		}
+		state.Plan.Payload = raw
+	}
+}
+
 func (b *wikiProgressBatch) prepareDocument(
 	ctx context.Context, s *wikiIngestService, op WikiPendingOp, doc *docIngestResult,
 	updates map[string][]SlugUpdate, folders []string, batchCtx *WikiBatchContext,
@@ -528,7 +600,7 @@ func (b *wikiProgressBatch) prepareDocument(
 	if state == nil || state.Plan == nil {
 		raw, slugs, err := buildWikiPlanPayload(
 			op.KnowledgeID, doc, wikiSlugUpdatesForDocument(updates, op.KnowledgeID),
-			folders, batchCtx.PlannedFolderID,
+			folders, batchCtx.PlannedFolderID, true,
 		)
 		if err != nil {
 			return nil, nil, nil, err
