@@ -46,9 +46,9 @@ func wikiStageInputHash(prompt string, params map[string]string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// wikiStageCheckpoint 是"每文档"的 Map 阶段内容寻址缓存句柄（Pass 0 段落、
-// 引用批次）。它永远是纯缓存：调用方命中后只跳过 LLM 调用，身份预留、目录规划
-// 与计划落库仍照常执行。nil 接收者代表禁用缓存（Get 恒 miss、Save 空操作），
+// wikiStageCheckpoint 是"每文档"的内容寻址缓存句柄（Map 阶段的 Pass 0 段落与引用批次、
+// 批级目录规划的每个 chunk）。它永远是纯缓存：调用方命中后只跳过 LLM 调用，身份预留、
+// 计划落库与页面写入仍照常执行。nil 接收者代表禁用缓存（Get 恒 miss、Save 空操作），
 // 让没有持久领取（Lite/旧路径/单测）的调用方照常工作。
 type wikiStageCheckpoint struct {
 	claim types.WikiProgressClaim

@@ -2259,6 +2259,19 @@ const wikiTaxonomyRelevantTopK = 3
 // fed forward as "existing folders" so later chunks converge onto the same tree.
 const wikiTaxonomyPlanChunkSize = 60
 
+// wikiTaxonomyPhaseMax bounds the WHOLE directory-planning pass of one delivery
+// (chunks plus the folder-similarity embedding). The former 2-minute cap could
+// not fit more than one chunk of a large batch, so every chunk after the first
+// hit `context deadline exceeded`. The caller still shrinks it to a fraction of
+// the delivery's remaining budget, and each completed chunk is cached, so a very
+// large batch converges across deliveries instead of rerunning from chunk 1.
+const wikiTaxonomyPhaseMax = 20 * time.Minute
+
+// wikiTaxonomyChunkTimeout bounds ONE planning chunk call. Per-chunk (instead of
+// one shared deadline) means a slow provider fails only the chunk in flight; the
+// chunks already planned are checkpointed and skipped on the next delivery.
+const wikiTaxonomyChunkTimeout = 5 * time.Minute
+
 const wikiTaxonomyEmptyTreeHint = "(none yet — this knowledge base has no folders, design a fresh directory)"
 
 type wikiTaxonomyNode struct {

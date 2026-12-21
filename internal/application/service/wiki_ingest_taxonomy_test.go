@@ -1,11 +1,83 @@
 package service
 
 import (
+	"context"
+	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/Tencent/WeKnora/internal/types"
 )
+
+// Directory planning must survive a delivery that only fits part of the batch:
+// each planned chunk is cached, so a rerun reuses the finished chunks and pays
+// only for the ones that never completed. Without this a large batch (593 items
+// = 10 chunks) restarts at chunk 1 on every retry.
+func TestWikiTaxonomyPlanChunksAreCheckpointed(t *testing.T) {
+	const itemCount = 2*wikiTaxonomyPlanChunkSize + 10 // three chunks
+	updates := make(map[string][]SlugUpdate, itemCount)
+	for i := 0; i < itemCount; i++ {
+		slug := fmt.Sprintf("entity/e-%03d", i)
+		updates[slug] = []SlugUpdate{{
+			Slug: slug, Type: types.WikiPageTypeEntity, Item: extractedItem{Name: slug},
+		}}
+	}
+
+	m := newWikiPageRetryModel()
+	// Answer each chunk with one assignment per slug it was given, so a reused
+	// chunk produces exactly the same map as a freshly planned one.
+	m.respond = func(_ context.Context, purpose, prompt string, _ int) (string, error) {
+		if purpose != "wiki_taxonomy_plan" {
+			return "", fmt.Errorf("unexpected purpose %q", purpose)
+		}
+		var sb strings.Builder
+		sb.WriteString(`{"assignments":[`)
+		first := true
+		for _, line := range strings.Split(prompt, "\n") {
+			const marker = "- slug: "
+			at := strings.Index(line, marker)
+			if at < 0 {
+				continue
+			}
+			slug := strings.TrimSpace(strings.Split(line[at+len(marker):], " |")[0])
+			if !first {
+				sb.WriteString(",")
+			}
+			first = false
+			fmt.Fprintf(&sb, `{"slug":%q,"path":["人物"]}`, slug)
+		}
+		sb.WriteString("]}")
+		return sb.String(), nil
+	}
+
+	s := &wikiIngestService{}
+	kb := &types.KnowledgeBase{ID: "kb-1"}
+	repo := &stageCheckpointFakeRepo{}
+	claim := stageCheckpointClaim()
+
+	// First delivery: every chunk calls the model and is cached as it completes.
+	first := newWikiStageCheckpoint(context.Background(), repo, claim)
+	plan := s.planBatchTaxonomy(context.Background(), m, kb, updates, "zh-CN", first)
+	first.Flush()
+	require.Len(t, plan, itemCount)
+	require.Equal(t, 3, m.count("wiki_taxonomy_plan"))
+	if _, saved := first.Stats(); saved != 3 {
+		t.Fatalf("saved checkpoints = %d, want 3", saved)
+	}
+
+	// Second delivery: all chunks come from the cache, no new model calls, and
+	// the plan is identical to the one the first delivery produced.
+	second := newWikiStageCheckpoint(context.Background(), repo, claim)
+	replan := s.planBatchTaxonomy(context.Background(), m, kb, updates, "zh-CN", second)
+	require.Len(t, replan, itemCount)
+	require.Equal(t, 3, m.count("wiki_taxonomy_plan"))
+	if reused, _ := second.Stats(); reused != 3 {
+		t.Fatalf("reused checkpoints = %d, want 3", reused)
+	}
+	require.Equal(t, plan, replan)
+}
 
 func TestFormatExistingTaxonomyForPrompt(t *testing.T) {
 	got := formatExistingTaxonomyForPrompt([][]string{

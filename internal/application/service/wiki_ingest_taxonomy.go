@@ -29,12 +29,18 @@ type wikiTaxonomyItem struct {
 // founding batch when the KB has no folders to anchor on. The returned map is
 // keyed by slug; an entry may be an empty slice when the item is unclassifiable.
 // Reduce applies these only to pages that don't already have a category.
+//
+// Each chunk is bounded by its own timeout (not one shared pass deadline) and its
+// raw output is content-addressed in cp, so a batch too large for one delivery
+// accumulates plans across retries instead of rerunning chunks 1..N every time.
+// cp may be nil (Lite/legacy/test paths), which degrades to "no cache".
 func (s *wikiIngestService) planBatchTaxonomy(
 	ctx context.Context,
 	chatModel chat.Chat,
 	kb *types.KnowledgeBase,
 	slugUpdates map[string][]SlugUpdate,
 	lang string,
+	cp *wikiStageCheckpoint,
 ) map[string][]string {
 	if kb == nil {
 		return nil
@@ -61,9 +67,12 @@ func (s *wikiIngestService) planBatchTaxonomy(
 	// directory. Small/healthy taxonomies are fed whole (best recall, no cost).
 	existing := s.selectRelevantFolders(ctx, kb, items, pool)
 
+	chunks := (len(items) + wikiTaxonomyPlanChunkSize - 1) / wikiTaxonomyPlanChunkSize
 	result := make(map[string][]string, len(items))
-	for start := 0; start < len(items); start += wikiTaxonomyPlanChunkSize {
-		if ctx.Err() != nil {
+	for start, index := 0, 1; start < len(items); start, index = start+wikiTaxonomyPlanChunkSize, index+1 {
+		if err := ctx.Err(); err != nil {
+			logger.Warnf(ctx, "wiki ingest: taxonomy plan stopped after %d/%d chunks: %v",
+				index-1, chunks, err)
 			break
 		}
 		end := start + wikiTaxonomyPlanChunkSize
@@ -83,14 +92,31 @@ func (s *wikiIngestService) planBatchTaxonomy(
 				it.slug, it.title, it.pageType, previewText(it.about, 120))
 		}
 
-		raw, err := s.generateWithTemplate(ctx, chatModel, agent.WikiTaxonomyPlanPrompt, map[string]string{
+		params := map[string]string{
 			"ExistingTaxonomy": tree,
 			"Items":            itemsBlock.String(),
 			"Language":         lang,
-		})
-		if err != nil {
-			logger.Warnf(ctx, "wiki ingest: taxonomy plan call failed (%d items): %v", len(chunk), err)
-			continue
+		}
+		hash := wikiStageInputHash(agent.WikiTaxonomyPlanPrompt, params)
+
+		var raw string
+		if cached, ok := cp.Get(types.WikiStageTaxonomyPlan, hash); ok {
+			raw = string(cached)
+			logger.Infof(ctx, "wiki ingest: taxonomy plan chunk %d/%d (%d items) reused from checkpoint",
+				index, chunks, len(chunk))
+		} else {
+			chunkCtx, stopChunk := wikiChildContext(ctx, wikiTaxonomyChunkTimeout)
+			var err error
+			raw, err = s.generateWithTemplate(chunkCtx, chatModel, agent.WikiTaxonomyPlanPrompt, params)
+			stopChunk()
+			if err != nil {
+				logger.Warnf(ctx, "wiki ingest: taxonomy plan chunk %d/%d (%d items) failed: %v",
+					index, chunks, len(chunk), err)
+				continue
+			}
+			cp.Save(types.WikiStageTaxonomyPlan, hash, []byte(raw))
+			logger.Infof(ctx, "wiki ingest: taxonomy plan chunk %d/%d (%d items) planned",
+				index, chunks, len(chunk))
 		}
 
 		for slug, path := range parseTaxonomyAssignments(raw) {

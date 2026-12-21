@@ -106,6 +106,10 @@ const (
 	WikiStageSummarySingle = "summary_one"
 	// WikiStageSummaryMerge 是各段摘要合成整篇（WikiSummaryMergePrompt）的输出缓存。
 	WikiStageSummaryMerge = "summary_merge"
+	// WikiStageTaxonomyPlan 是批级目录规划（WikiTaxonomyPlanPrompt）逐 chunk 的
+	// 输出缓存。规划面向整批文档，但缓存行按文档身份落库，键由输入哈希决定，
+	// 因此同一批重投时已规划过的 chunk 直接命中、只补未完成的部分。
+	WikiStageTaxonomyPlan = "taxonomy_plan"
 )
 
 // WikiIngestStageCheckpoint 是 Map 内部单个阶段调用的内容寻址缓存行：以输入哈希

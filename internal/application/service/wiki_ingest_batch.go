@@ -848,8 +848,17 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
 	}
 	// Directory suggestions are optional. Bound them separately so a stalled
 	// planner cannot prevent all completed Map outputs from being committed.
-	taxonomyCtx, stopTaxonomy := wikiPhaseContext(taxonomyCtx, 2*time.Minute, 4)
-	plan := s.planBatchTaxonomy(taxonomyCtx, chatModel, kb, slugUpdates, lang)
+	// Each chunk is checkpointed and gets its own call allowance, so a batch too
+	// large for one delivery accumulates planned folders across retries instead
+	// of restarting at chunk 1 (the old shared 2-minute pass deadline could not
+	// fit more than one chunk of a large batch).
+	taxonomyCtx, stopTaxonomy := wikiPhaseContext(taxonomyCtx, wikiTaxonomyPhaseMax, 3)
+	var taxonomyCp *wikiStageCheckpoint
+	if progress != nil {
+		taxonomyCp = progress.taxonomyCheckpoint(payload.KnowledgeID)
+	}
+	plan := s.planBatchTaxonomy(taxonomyCtx, chatModel, kb, slugUpdates, lang, taxonomyCp)
+	taxonomyCp.Flush()
 	stopTaxonomy()
 	batchCtx.PlannedFolderID = s.resolvePlannedFolders(ctx, kb, plan)
 
@@ -1688,7 +1697,9 @@ func (s *wikiIngestService) mapOneDocument(
 	// Per-document Map-stage cache (Pass 0 segments, citation batches). Nil when
 	// there is no durable claim, so Lite/legacy/test paths keep running uncached.
 	// It only lets a restart skip already-completed LLM calls; identity
-	// reservation, taxonomy planning and the plan write still run every time.
+	// reservation and the plan write still run every time. (The batch-level
+	// directory plan is checkpointed per chunk on the same handle, see
+	// taxonomyCheckpoint.)
 	cp := batchCtx.StageCheckpoint(op.dbID)
 
 	// Open a postprocess.wiki subspan under the parent attempt's

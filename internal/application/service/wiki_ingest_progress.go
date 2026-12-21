@@ -247,6 +247,27 @@ func (b *wikiProgressBatch) seedStageCheckpoints(ctx context.Context, batchCtx *
 	batchCtx.stageCheckpoints = cps
 }
 
+// taxonomyCheckpoint 选出批级目录规划使用的阶段缓存句柄。规划覆盖整批文档，但缓存行
+// 按「文档身份」落库（tenant + kb + knowledge_id），所以只要同一个文档反复投递就会命中。
+// 优先用本次选中的文档，否则取最小的领取 id，保证跨投递的键尽量稳定；没有持久领取时返回
+// nil，规划照常执行但不缓存。
+func (b *wikiProgressBatch) taxonomyCheckpoint(preferred string) *wikiStageCheckpoint {
+	if b == nil || len(b.claims) == 0 {
+		return nil
+	}
+	if op, ok := b.canonical[preferred]; ok {
+		if cp := b.stageCheckpoints[op.dbID]; cp != nil {
+			return cp
+		}
+	}
+	ids := make([]int64, 0, len(b.claims))
+	for id := range b.claims {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return b.stageCheckpoints[ids[0]]
+}
+
 func decodeWikiDurablePlan(state *types.WikiIngestPlanState) (*wikiDurablePlan, error) {
 	if state == nil || state.Plan == nil {
 		return nil, types.ErrWikiProgressPlanMissing

@@ -40,6 +40,20 @@ func wikiPhaseContext(ctx context.Context, limit time.Duration, divisor int) (co
 	return context.WithTimeout(ctx, limit)
 }
 
+// wikiChildContext bounds ONE step inside an already-bounded phase. Unlike
+// wikiPhaseContext it never divides the parent's remaining time: a sequence of
+// steps (e.g. taxonomy planning chunks) each gets its full per-step allowance
+// while the phase deadline still stops the sequence as a whole. The child never
+// outlives the parent, so an expiring delivery still cuts the step short.
+func wikiChildContext(ctx context.Context, limit time.Duration) (context.Context, context.CancelFunc) {
+	if end, ok := ctx.Deadline(); ok {
+		if left := time.Until(end); left < limit {
+			limit = left
+		}
+	}
+	return context.WithTimeout(ctx, limit)
+}
+
 // Only the publication of durable receipts and the final counter transaction
 // may use the cleanup grace. All documents share a single absolute deadline,
 // so a backlog cannot extend it per page. Preserve explicit worker shutdown.

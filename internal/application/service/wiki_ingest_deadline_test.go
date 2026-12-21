@@ -86,6 +86,28 @@ func TestWikiCancelledModelLeaderDoesNotPoisonNextDelivery(t *testing.T) {
 	require.EqualValues(t, 1, next.calls.Load())
 }
 
+// wikiChildContext bounds one step inside a phase without dividing the parent's
+// remaining time (unlike wikiPhaseContext), so a series of taxonomy chunks each
+// get a full allowance; but a child still never outlives its parent.
+func TestWikiChildContextKeepsPerStepAllowanceAndParentCeiling(t *testing.T) {
+	parent, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	child, stop := wikiChildContext(parent, 4*time.Second)
+	defer stop()
+	end, ok := child.Deadline()
+	require.True(t, ok)
+	require.WithinDuration(t, time.Now().Add(4*time.Second), end, time.Second)
+
+	// A step whose allowance exceeds the parent's remainder must not outlive it.
+	short, cancelShort := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancelShort()
+	capped, stopCapped := wikiChildContext(short, 4*time.Second)
+	defer stopCapped()
+	end, ok = capped.Deadline()
+	require.True(t, ok)
+	require.WithinDuration(t, time.Now().Add(300*time.Millisecond), end, 200*time.Millisecond)
+}
+
 func TestWikiOptionalTaxonomyTimeoutStillPublishes(t *testing.T) {
 	s, db, _, m, _ := newMeteredWikiBatch(t, nil)
 	task := seedWikiLookupTask(t, s, db, "kb-1", "k-1")
