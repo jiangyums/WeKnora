@@ -11,6 +11,7 @@ import (
 	"time"
 
 	apprepo "github.com/Tencent/WeKnora/internal/application/repository"
+	"github.com/Tencent/WeKnora/internal/logger"
 
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
@@ -357,6 +358,164 @@ func (b *wikiProgressBatch) prepare(
 	return pending, recoveredDocs, affected, errors.Join(prepareErrors...)
 }
 
+// wikiSlugUpdatesForDocument extracts one document's own updates from the
+// batch-level slug map (each group may hold contributions from several docs).
+func wikiSlugUpdatesForDocument(updates map[string][]SlugUpdate, knowledgeID string) []SlugUpdate {
+	if len(updates) == 0 {
+		return nil
+	}
+	out := make([]SlugUpdate, 0, len(updates))
+	for _, group := range updates {
+		for _, u := range group {
+			if u.KnowledgeID == knowledgeID {
+				out = append(out, u)
+			}
+		}
+	}
+	return out
+}
+
+// buildWikiPlanPayload renders one document's frozen Map artifact: the document
+// summary/pages plus its own slug updates, and the sorted slug list the
+// repository keys the plan and its receipts by. folders are only meaningful for
+// retract ops. plannedFolders carries the Taxonomy mapping when the caller has
+// it (prepare time) and is empty when the artifact is frozen at Map time.
+func buildWikiPlanPayload(
+	knowledgeID string,
+	doc *docIngestResult,
+	docUpdates []SlugUpdate,
+	folders []string,
+	plannedFolders map[string]string,
+) (json.RawMessage, []string, error) {
+	plan := wikiDurablePlan{
+		Version:        wikiIngestPlanVersion,
+		Folders:        append([]string(nil), folders...),
+		PlannedFolders: make(map[string]string),
+	}
+	if doc != nil {
+		plan.Document = &wikiDurableDocument{
+			KnowledgeID: doc.KnowledgeID,
+			DocTitle:    doc.DocTitle,
+			Summary:     doc.Summary,
+			Pages:       doc.Pages,
+			MapStats:    doc.MapStats,
+		}
+	}
+	slugs := make([]string, 0, len(docUpdates))
+	seen := make(map[string]bool, len(docUpdates))
+	for _, u := range docUpdates {
+		plan.Updates = append(plan.Updates, u)
+		if !seen[u.Slug] {
+			seen[u.Slug] = true
+			slugs = append(slugs, u.Slug)
+			plan.PlannedFolders[u.Slug] = plannedFolders[u.Slug]
+		}
+	}
+	sort.Strings(slugs)
+	if plan.Document != nil {
+		// 文档索引也冻结规范化之后的 slug，避免恢复时仍指向 Map 的临时拼写。
+		refs := make(map[string]string)
+		for _, ref := range plan.Document.Pages {
+			refs[ref.Slug] = ref.Title
+		}
+		for _, u := range plan.Updates {
+			if _, exists := refs[u.Slug]; exists {
+				continue
+			}
+			switch u.Type {
+			case types.WikiPageTypeEntity, types.WikiPageTypeConcept:
+				refs[u.Slug] = u.Item.Name
+			case "summary":
+				refs[u.Slug] = u.DocTitle
+			}
+		}
+		plan.Document.Pages = nil
+		for _, slug := range slugs {
+			if title, ok := refs[slug]; ok {
+				plan.Document.Pages = append(plan.Document.Pages, wikiIngestPageRef{Slug: slug, Title: title})
+			}
+		}
+	}
+	raw, err := json.Marshal(plan)
+	if err != nil {
+		return nil, nil, err
+	}
+	return raw, slugs, nil
+}
+
+// persistMapStates freezes each document's Map artifact as soon as Map (and the
+// identity remap) is done, before Taxonomy or Reduce run. The durable plan is
+// what lets a later delivery skip Map entirely (see restored()): without this
+// early write a round that dies in Taxonomy or Reduce leaves only per-call
+// checkpoints, so the next round walks Pass 0/citations/summaries again even
+// though nothing about the document changed. Planned folders stay empty here;
+// Taxonomy's own per-chunk cache makes a later re-plan cheap, and prepare()
+// merges the fresh mapping into the round that plans it.
+func (b *wikiProgressBatch) persistMapStates(
+	ctx context.Context,
+	ops,
+	failed []WikiPendingOp,
+	docs []*docIngestResult,
+	updates map[string][]SlugUpdate,
+	foldersByKID map[string][]string,
+) {
+	if b == nil || b.repo == nil {
+		return
+	}
+	failedIDs := make(map[int64]bool, len(failed))
+	for _, op := range failed {
+		failedIDs[op.dbID] = true
+	}
+	docByID := make(map[string]*docIngestResult, len(docs))
+	for _, doc := range docs {
+		if doc != nil {
+			docByID[doc.KnowledgeID] = doc
+		}
+	}
+	for _, op := range ops {
+		if failedIDs[op.dbID] || op.Op != WikiOpIngest {
+			continue
+		}
+		if state := b.states[op.dbID]; state != nil && state.Plan != nil {
+			continue // already frozen (this round, an earlier one, or a resume)
+		}
+		doc := docByID[op.KnowledgeID]
+		docUpdates := wikiSlugUpdatesForDocument(updates, op.KnowledgeID)
+		if doc == nil && len(docUpdates) == 0 {
+			continue
+		}
+		raw, slugs, err := buildWikiPlanPayload(
+			op.KnowledgeID, doc, docUpdates, foldersByKID[op.KnowledgeID], nil,
+		)
+		if err != nil {
+			logger.Warnf(ctx, "wiki ingest: could not build plan for %s: %v", op.KnowledgeID, err)
+			continue
+		}
+		claim := b.claims[op.dbID]
+		for attempt := 1; attempt <= 3; attempt++ {
+			state, saveErr := b.repo.SaveWikiIngestPlan(ctx, claim, raw, slugs)
+			if saveErr == nil {
+				b.states[op.dbID] = state
+				break
+			}
+			err = saveErr
+			if ctx.Err() != nil || lostWikiProgress(saveErr) || attempt == 3 {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Duration(attempt) * 200 * time.Millisecond):
+			}
+		}
+		if err != nil {
+			// Not fatal: prepare() writes the plan again later if needed, and
+			// repeating Map cannot fix a plan-write failure.
+			logger.Warnf(ctx, "wiki ingest: early plan write failed for %s: %v", op.KnowledgeID, err)
+		}
+	}
+}
+
 func (b *wikiProgressBatch) prepareDocument(
 	ctx context.Context, s *wikiIngestService, op WikiPendingOp, doc *docIngestResult,
 	updates map[string][]SlugUpdate, folders []string, batchCtx *WikiBatchContext,
@@ -367,60 +526,10 @@ func (b *wikiProgressBatch) prepareDocument(
 	claim := b.claims[op.dbID]
 	state := b.states[op.dbID]
 	if state == nil || state.Plan == nil {
-		plan := wikiDurablePlan{
-			Version:        wikiIngestPlanVersion,
-			Folders:        append([]string(nil), folders...),
-			PlannedFolders: make(map[string]string),
-		}
-		if doc != nil {
-			plan.Document = &wikiDurableDocument{
-				KnowledgeID: doc.KnowledgeID,
-				DocTitle:    doc.DocTitle,
-				Summary:     doc.Summary,
-				Pages:       doc.Pages,
-				MapStats:    doc.MapStats,
-			}
-		}
-		slugs := make([]string, 0)
-		for slug, group := range updates {
-			included := false
-			for _, u := range group {
-				if u.KnowledgeID == op.KnowledgeID {
-					plan.Updates = append(plan.Updates, u)
-					included = true
-				}
-			}
-			if included {
-				slugs = append(slugs, slug)
-				plan.PlannedFolders[slug] = batchCtx.PlannedFolderID[slug]
-			}
-		}
-		sort.Strings(slugs)
-		if plan.Document != nil {
-			// 文档索引也冻结规范化之后的 slug，避免恢复时仍指向 Map 的临时拼写。
-			refs := make(map[string]string)
-			for _, ref := range plan.Document.Pages {
-				refs[ref.Slug] = ref.Title
-			}
-			for _, u := range plan.Updates {
-				if _, exists := refs[u.Slug]; exists {
-					continue
-				}
-				switch u.Type {
-				case types.WikiPageTypeEntity, types.WikiPageTypeConcept:
-					refs[u.Slug] = u.Item.Name
-				case "summary":
-					refs[u.Slug] = u.DocTitle
-				}
-			}
-			plan.Document.Pages = nil
-			for _, slug := range slugs {
-				if title, ok := refs[slug]; ok {
-					plan.Document.Pages = append(plan.Document.Pages, wikiIngestPageRef{Slug: slug, Title: title})
-				}
-			}
-		}
-		raw, err := json.Marshal(plan)
+		raw, slugs, err := buildWikiPlanPayload(
+			op.KnowledgeID, doc, wikiSlugUpdatesForDocument(updates, op.KnowledgeID),
+			folders, batchCtx.PlannedFolderID,
+		)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -487,6 +596,12 @@ func (b *wikiProgressBatch) prepareDocument(
 		}
 	}
 	for slug, folder := range plan.PlannedFolders {
+		if folder == "" {
+			// The plan may have been frozen at Map time, before Taxonomy ran.
+			// Keep whatever this round's planner just produced instead of
+			// clearing it with the empty placeholder.
+			continue
+		}
 		batchCtx.PlannedFolderID[slug] = folder
 	}
 	return pending, recovered, affected, nil

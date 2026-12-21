@@ -833,6 +833,15 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
 	// planning and Reduce lock by slug.
 	slugUpdates = s.remapSlugUpdatesByIdentity(ctx, payload.KnowledgeBaseID, slugUpdates, batchCtx)
 
+	// Freeze each document's Map artifact now, before Taxonomy and Reduce. The
+	// durable plan is what lets a later delivery skip Map entirely: a round that
+	// dies in Taxonomy or Reduce then resumes from the plan instead of walking
+	// Pass 0 / citations / summaries again (which today cost hours of model
+	// calls per retry on a large document).
+	if progress != nil {
+		progress.persistMapStates(ctx, pendingOps, failedOps, docResults, slugUpdates, retractFoldersByKID)
+	}
+
 	// Plan the directory once for the whole batch BEFORE reduce. Reduce writes
 	// pages in parallel, so it can't converge on shared folders on its own; this
 	// single pass assigns every new entity/concept slug a coherent category_path
@@ -852,10 +861,23 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
 	// planned folders across retries instead of restarting at chunk 1. While the
 	// planner still shares this delivery with Reduce, it is capped to a share of
 	// the remaining time: a stalled planner must never prevent the Map outputs
-	// already produced from being committed as pages. (Giving the planner a whole
-	// delivery is stage 2 of the staged-pipeline work, where Taxonomy runs in its
-	// own round.)
-	taxonomyCtx, stopTaxonomy := wikiPhaseContext(taxonomyCtx, wikiTaxonomyPhaseMax, 3)
+	// already produced from being committed as pages. When every document in the
+	// batch already has a frozen plan (this round did no Map work), Taxonomy is
+	// the only stage before Reduce and may use the remaining budget up to its cap.
+	taxonomyDivisor := 3
+	if progress != nil && len(pendingOps) > 0 {
+		restoredAll := true
+		for _, op := range pendingOps {
+			if !progress.restored(op) {
+				restoredAll = false
+				break
+			}
+		}
+		if restoredAll {
+			taxonomyDivisor = 1
+		}
+	}
+	taxonomyCtx, stopTaxonomy := wikiPhaseContext(taxonomyCtx, wikiTaxonomyPhaseMax, taxonomyDivisor)
 	var taxonomyCp *wikiStageCheckpoint
 	if progress != nil {
 		taxonomyCp = progress.taxonomyCheckpoint(batchCtx, payload.KnowledgeID)
