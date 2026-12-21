@@ -83,6 +83,27 @@ type modelPoolSlot struct {
 	keyFP string
 }
 
+// modelPoolExcludedKey carries the slot IDs one logical call must avoid after a
+// failed attempt, so its in-call retries land on DIFFERENT slots instead of
+// hammering the same (possibly dying) one again.
+type modelPoolExcludedKey struct{}
+
+func withModelPoolExcludedSlots(ctx context.Context, ids []string) context.Context {
+	if len(ids) == 0 {
+		return ctx
+	}
+	m := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		m[id] = struct{}{}
+	}
+	return context.WithValue(ctx, modelPoolExcludedKey{}, m)
+}
+
+func modelPoolExcludedSlotsFrom(ctx context.Context) map[string]struct{} {
+	v, _ := ctx.Value(modelPoolExcludedKey{}).(map[string]struct{})
+	return v
+}
+
 // identity is the observability identity attached to each call's context.
 func (s modelPoolSlot) identity() types.ModelSlot {
 	return types.ModelSlot{SlotID: s.slotID, KeyFingerprint: s.keyFP}
@@ -516,7 +537,22 @@ func (p *modelPoolChat) buildFallbackChat(ctx context.Context) (chat.Chat, error
 // Redis failures fail open to the requested model via the normal rawChat path.
 // On a pooled result the release func must be called when the call completes.
 func (p *modelPoolChat) prepare(ctx context.Context) (modelPoolSlot, chat.Chat, bool, func(), error) {
-	slot, releaseActive, err := acquireModelPoolSlot(ctx, p.svc.rdb, p.tenantID, p.slots)
+	// Respect the per-call exclusion set: a retry inside one logical call must
+	// not land on the slot that just failed (it may be dying or throttled).
+	slots := p.slots
+	if excl := modelPoolExcludedSlotsFrom(ctx); len(excl) > 0 {
+		filtered := make([]modelPoolSlot, 0, len(slots))
+		for _, s := range slots {
+			if _, bad := excl[s.slotID]; !bad {
+				filtered = append(filtered, s)
+			}
+		}
+		if len(filtered) == 0 {
+			return modelPoolSlot{}, nil, false, func() {}, errModelPoolExhausted
+		}
+		slots = filtered
+	}
+	slot, releaseActive, err := acquireModelPoolSlot(ctx, p.svc.rdb, p.tenantID, slots)
 	if err != nil {
 		if ctx.Err() != nil {
 			return modelPoolSlot{}, nil, false, func() {}, ctx.Err()
@@ -605,7 +641,18 @@ func (p *modelPoolChat) Chat(
 	ctx context.Context, messages []chat.Message, opts *chat.ChatOptions,
 ) (*types.ChatResponse, error) {
 	var lastErr error
+	// failedSlots accumulates the slot IDs that already failed inside THIS
+	// logical call; each retry excludes them so the attempts spread across
+	// distinct slots instead of re-hitting the same (possibly dying) one.
+	failedSlots := make(map[string]struct{})
 	for attempt := 0; attempt < modelPoolMaxAttempts; attempt++ {
+		if attempt > 0 && len(failedSlots) > 0 {
+			ids := make([]string, 0, len(failedSlots))
+			for id := range failedSlots {
+				ids = append(ids, id)
+			}
+			ctx = withModelPoolExcludedSlots(ctx, ids)
+		}
 		slot, client, pooled, release, err := p.prepare(ctx)
 		if err != nil {
 			return nil, err
@@ -619,6 +666,10 @@ func (p *modelPoolChat) Chat(
 		resp, callErr := client.Chat(types.WithModelSlot(ctx, slot.identity()), messages, opts)
 		release()
 		p.observeDetached(ctx, slot, true, callErr)
+		if pooled {
+			// Remember the failed slot so the next attempt avoids it.
+			failedSlots[slot.slotID] = struct{}{}
+		}
 		if callErr == nil {
 			return resp, nil
 		}
