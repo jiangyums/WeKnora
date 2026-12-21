@@ -517,7 +517,9 @@ func (b *wikiProgressBatch) persistMapStates(
 			// Not fatal: prepare() writes the plan again later if needed, and
 			// repeating Map cannot fix a plan-write failure.
 			logger.Warnf(ctx, "wiki ingest: early plan write failed for %s: %v", op.KnowledgeID, err)
+			continue
 		}
+		logger.Infof(ctx, "wiki ingest: froze the Map plan for %s (%d slugs) before taxonomy", op.KnowledgeID, len(slugs))
 	}
 }
 

@@ -661,6 +661,7 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
 		eg.Go(func() error {
 			// 计划已落库就复用其规范 slug 和 Map 输出，不重复调用提取模型。
 			if progress != nil && progress.restored(op) {
+				logger.Infof(mapCtx, "wiki ingest: reusing the frozen Map plan for %s; Map skipped", op.KnowledgeID)
 				mapMu.Lock()
 				if op.Op == WikiOpRetract {
 					retractOps++
