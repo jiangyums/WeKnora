@@ -255,6 +255,25 @@ cd /root/WeKnora && docker compose --profile docker-app --profile docker-fronten
   + 补 fork 新增的表；超时常量（`wikiIngestTaskTimeout` 等）保留 fork 版本。
 - 合并后必须跑：`CGO_ENABLED=1 go build ./...`、`go vet ./...`、以及 wiki/graph 相关
   `go test`（夹具与迁移编号问题只有测试能暴露）。
+
+### 迁移撞号实战手册（222 已踩过 3 次，务必先读）
+
+**症状（按发现顺序）**：
+1. 启动即挂：`failed to create embedded migration source: duplicate migration file: 000146_wiki_stage_checkpoints.down.sql`（golang-migrate 按版本号去重，同号不同内容直接拒）；
+2. 启动正常但运行时报错：`relation "wiki_ingest_map_steps" does not exist`（更阴险——DB 停在旧编号 147，合并后的二进制把上游的 146/147 当成"已应用"跳过，表根本没建）。
+
+**根因**：fork 与 upstream 各自独立新增迁移，编号撞车；DB 版本号只认数字不认内容。
+
+**规则**：
+1. 合 upstream 前先 `ls migrations/versioned migrations/sqlite | sort | tail` 对表，fork 新迁移一律排在 upstream 最新之后；
+2. **fork 的迁移如果在"DB 已应用过旧编号"的库上要生效，必须幂等**（`CREATE TABLE IF NOT EXISTS`），
+   不能只改号——改号后 golang-migrate 认为"还没应用"，会重跑 CREATE TABLE 撞"already exists"。
+   222 实际案例：上游 146（map_steps）/147（contributions）撞 fork 旧 146/147 → 合并为幂等 `000148`（checkpoint 表）；
+   之后又发现 146/147 的表在旧库上缺失 → 再加幂等 `000149`（map_steps + contributions 双表 + 级联触发器）；
+3. 生产库已手工补表时，新迁移也要加（幂等 no-op），保证全新库也能建对；
+4. 撞号/缺表都是**编译期发现不了**的：只跑 `go build`/`go vet` 过没用，必须跑迁移相关测试
+   （`go test ./internal/application/repository`）+ 启动后实际触发一次相关功能。
+
 - 撞号后不要只改号重跑：若 fork 的迁移**已在生产库应用过**（DB 版本号 >= 该迁移），改号重跑会撞“表已存在”。
   正确做法是把 fork 的相关迁移**合并成一个幂等迁移**（如 `CREATE TABLE IF NOT EXISTS`），
   既让已应用的库直接跳过、又对新库一步建成。222 实际踩过：versioned 146/147 与 upstream 撞号
