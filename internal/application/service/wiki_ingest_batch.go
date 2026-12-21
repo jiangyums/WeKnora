@@ -855,7 +855,7 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
 	taxonomyCtx, stopTaxonomy := wikiPhaseContext(taxonomyCtx, wikiTaxonomyPhaseMax, 3)
 	var taxonomyCp *wikiStageCheckpoint
 	if progress != nil {
-		taxonomyCp = progress.taxonomyCheckpoint(payload.KnowledgeID)
+		taxonomyCp = progress.taxonomyCheckpoint(batchCtx, payload.KnowledgeID)
 	}
 	plan := s.planBatchTaxonomy(taxonomyCtx, chatModel, kb, slugUpdates, lang, taxonomyCp)
 	taxonomyCp.Flush()

@@ -251,12 +251,14 @@ func (b *wikiProgressBatch) seedStageCheckpoints(ctx context.Context, batchCtx *
 // 按「文档身份」落库（tenant + kb + knowledge_id），所以只要同一个文档反复投递就会命中。
 // 优先用本次选中的文档，否则取最小的领取 id，保证跨投递的键尽量稳定；没有持久领取时返回
 // nil，规划照常执行但不缓存。
-func (b *wikiProgressBatch) taxonomyCheckpoint(preferred string) *wikiStageCheckpoint {
-	if b == nil || len(b.claims) == 0 {
+func (b *wikiProgressBatch) taxonomyCheckpoint(
+	batchCtx *WikiBatchContext, preferred string,
+) *wikiStageCheckpoint {
+	if b == nil || batchCtx == nil || len(b.claims) == 0 {
 		return nil
 	}
 	if op, ok := b.canonical[preferred]; ok {
-		if cp := b.stageCheckpoints[op.dbID]; cp != nil {
+		if cp := batchCtx.StageCheckpoint(op.dbID); cp != nil {
 			return cp
 		}
 	}
@@ -265,7 +267,7 @@ func (b *wikiProgressBatch) taxonomyCheckpoint(preferred string) *wikiStageCheck
 		ids = append(ids, id)
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-	return b.stageCheckpoints[ids[0]]
+	return batchCtx.StageCheckpoint(ids[0])
 }
 
 func decodeWikiDurablePlan(state *types.WikiIngestPlanState) (*wikiDurablePlan, error) {
