@@ -115,6 +115,11 @@ func (s *wikiIngestService) extractCandidateSlugs(
 		// frozen into a permanent skip on every later delivery.
 		if _, perr := parseSegmentedExtraction(raw); perr == nil {
 			cp.Save(stage, hash, []byte(raw))
+			// Per-segment durability: without this flush a failure mid-stage
+			// (restart, pool exhaustion, one bad segment) would discard every
+			// segment already extracted in this pass, since the next flush point
+			// is only reached after the whole pass drains.
+			cp.Flush()
 		}
 		return raw, nil
 	}
@@ -466,9 +471,12 @@ func (s *wikiIngestService) classifyChunkCitations(
 				return nil
 			}
 			// Cache only successfully-parsed batches so a historically malformed
-			// one can still be retried on a different pool model.
+			// one can still be retried on a different pool model. Flush right
+			// away: a failure in a later batch must not discard the batches that
+			// already completed.
 			if !cached {
 				cp.Save(types.WikiStageCitation, hash, []byte(raw))
+				cp.Flush()
 			}
 
 			// Translate handles → real chunk UUIDs; drop unknown handles.

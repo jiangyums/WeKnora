@@ -994,6 +994,9 @@ func (s *wikiIngestService) generateSummaryCall(
 		}
 		content := strings.TrimSpace(res.Content)
 		cp.Save(stage, hash, []byte(content))
+		// Flush per unit: a later segment or merge round failing must not cost
+		// the summaries already produced.
+		cp.Flush()
 		return content, nil
 	}
 	return "", lastErr
