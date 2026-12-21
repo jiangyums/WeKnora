@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/Tencent/WeKnora/internal/agent"
 	"github.com/Tencent/WeKnora/internal/types"
 )
 
@@ -69,62 +70,70 @@ func TestWikiCitationBatchCheckpointsFlushPerBatch(t *testing.T) {
 	require.Equal(t, []string{"chunk-one", "chunk-two"}, got2["entity/alpha"])
 }
 
-// Summary segments must be durable one segment at a time: a later segment
-// failing must not cost the summaries already produced.
-func TestWikiSummarySegmentCheckpointsFlushPerSegment(t *testing.T) {
+// Summary units must be durable one call at a time: a failure in a later unit
+// must not cost the summaries already produced, and a fresh handle for the same
+// document reuses them.
+func TestWikiSummaryCallCheckpointsFlushPerUnit(t *testing.T) {
 	ctx := tenantTestCtx(1)
 	repo := &stageCheckpointFakeRepo{}
 	claim := stageCheckpointClaim()
-	batchCtx := &WikiBatchContext{}
-	segments := []string{"第一段内容", "第二段内容"}
+	svc := &wikiIngestService{}
+	cp := newWikiStageCheckpoint(ctx, repo, claim)
 
-	// First delivery: segment one completes and is flushed, segment two fails.
-	m := &longDocChatModel{
-		respHandle: func(_ context.Context, purpose, prompt string) (*types.ChatResponse, error) {
-			switch purpose {
-			case "wiki_summary_segment":
-				if strings.Contains(prompt, "第二段内容") {
-					return nil, errors.New("provider exploded")
-				}
-				return &types.ChatResponse{Content: "PART: 第一段摘要", FinishReason: "stop"}, nil
-			case "wiki_summary_merge":
-				return &types.ChatResponse{Content: "SUMMARY: 合并完成", FinishReason: "stop"}, nil
-			default:
+	segmentParams := func(content string) map[string]string {
+		return map[string]string{
+			"Content": content, "PartIndex": "1", "TotalParts": "2",
+			"Language": "Chinese", "ExtractedSlugs": "",
+			"CustomInstructions": "", "InstructionScope": "wiki_content",
+		}
+	}
+
+	okModel := &longDocChatModel{
+		respHandle: func(_ context.Context, purpose, _ string) (*types.ChatResponse, error) {
+			if purpose != "wiki_summary_segment" {
 				return nil, errors.New("unexpected purpose " + purpose)
 			}
+			return &types.ChatResponse{Content: "PART: 第一段摘要", FinishReason: "stop"}, nil
 		},
 	}
-	cp := newWikiStageCheckpoint(ctx, repo, claim)
-	_, _, err := (&wikiIngestService{}).generateDocumentSummary(
-		ctx, m, segments, "Chinese", "", batchCtx, cp)
-	require.Error(t, err)
+	out, err := svc.generateSummaryCall(ctx, okModel, agent.WikiSummarySegmentPrompt,
+		segmentParams("第一段内容"), types.WikiStageSummarySegment, "segment 1/2", cp)
+	require.NoError(t, err)
+	require.Equal(t, "PART: 第一段摘要", out)
 	require.Len(t, repo.stored, 1,
-		"the completed segment must be durable before the failing segment runs")
-	require.Empty(t, m.promptsFor("wiki_summary_merge"))
+		"a completed summary unit must be durable immediately")
 
-	// Second delivery: segment one is served from the cache and only the failed
-	// segment runs again, then the merge.
-	m2 := &longDocChatModel{
+	// A later unit failing must not discard the completed one.
+	badModel := &longDocChatModel{
 		respHandle: func(_ context.Context, purpose, _ string) (*types.ChatResponse, error) {
-			switch purpose {
-			case "wiki_summary_segment":
-				return &types.ChatResponse{Content: "PART: 第二段摘要", FinishReason: "stop"}, nil
-			case "wiki_summary_merge":
-				return &types.ChatResponse{Content: "SUMMARY: 合并完成", FinishReason: "stop"}, nil
-			default:
+			if purpose != "wiki_summary_segment" {
 				return nil, errors.New("unexpected purpose " + purpose)
 			}
+			return nil, errors.New("provider exploded")
+		},
+	}
+	_, err = svc.generateSummaryCall(ctx, badModel, agent.WikiSummarySegmentPrompt,
+		segmentParams("第二段内容"), types.WikiStageSummarySegment, "segment 2/2", cp)
+	require.Error(t, err)
+	require.Len(t, repo.stored, 1)
+
+	// A fresh handle for the same document (restart/retry) reuses the unit.
+	calls := 0
+	cachedModel := &longDocChatModel{
+		respHandle: func(_ context.Context, purpose, _ string) (*types.ChatResponse, error) {
+			if purpose != "wiki_summary_segment" {
+				return nil, errors.New("unexpected purpose " + purpose)
+			}
+			calls++
+			return &types.ChatResponse{Content: "PART: 第一段摘要", FinishReason: "stop"}, nil
 		},
 	}
 	second := newWikiStageCheckpoint(ctx, repo, claim)
-	out, _, err := (&wikiIngestService{}).generateDocumentSummary(
-		ctx, m2, segments, "Chinese", "", batchCtx, second)
+	out2, err := svc.generateSummaryCall(ctx, cachedModel, agent.WikiSummarySegmentPrompt,
+		segmentParams("第一段内容"), types.WikiStageSummarySegment, "segment 1/2", second)
 	require.NoError(t, err)
-	require.True(t, strings.HasPrefix(out, "SUMMARY:"))
-	require.Len(t, m2.promptsFor("wiki_summary_segment"), 1,
-		"only the failed segment may reach the model on a retry")
-	require.Len(t, m2.promptsFor("wiki_summary_merge"), 1)
-	require.Len(t, repo.stored, 3, "two segments plus the merge must be cached")
+	require.Equal(t, "PART: 第一段摘要", out2)
+	require.Zero(t, calls, "the cached unit must not reach the model again")
 }
 
 // Pass 0 extraction must be durable one segment at a time as well.
