@@ -30,3 +30,9 @@ $$;
 DROP TRIGGER IF EXISTS wiki_pages_cascade ON wiki_pages;
 CREATE TRIGGER wiki_pages_cascade AFTER DELETE ON wiki_pages
     FOR EACH ROW EXECUTE FUNCTION wiki_drop_deleted_contributions();
+
+-- Upstream's 000147 also ALTERs wiki_pages: ADD COLUMN contribution_version. That ALTER was
+-- skipped on databases already at the fork's old 147 (golang-migrate keys on the
+-- version number), so page writes failed with `column "contribution_version" does not
+-- exist` until now. Add it idempotently so fresh and already-at-149 DBs converge.
+ALTER TABLE wiki_pages ADD COLUMN IF NOT EXISTS contribution_version BIGINT NOT NULL DEFAULT 0;
