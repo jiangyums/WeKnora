@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -63,9 +64,10 @@ func TestWikiTaxonomyPlanChunksAreCheckpointed(t *testing.T) {
 	// The first chunk must already be on disk before the second one starts, so a
 	// hard interruption between chunks keeps everything planned so far.
 	first := newWikiStageCheckpoint(context.Background(), repo, claim)
-	plan := s.planBatchTaxonomy(context.Background(), m, kb, updates, "zh-CN", first)
+	plan, complete := s.planBatchTaxonomy(context.Background(), m, kb, updates, "zh-CN", first)
 	first.Flush()
 	require.Len(t, plan, itemCount)
+	require.True(t, complete, "a pass that planned every chunk is complete")
 	require.Equal(t, 3, m.count("wiki_taxonomy_plan"))
 	require.Equal(t, []int{0, 1, 2}, rowsBeforeCall,
 		"each chunk must see the previously planned chunks already persisted")
@@ -76,13 +78,66 @@ func TestWikiTaxonomyPlanChunksAreCheckpointed(t *testing.T) {
 	// Second delivery: all chunks come from the cache, no new model calls, and
 	// the plan is identical to the one the first delivery produced.
 	second := newWikiStageCheckpoint(context.Background(), repo, claim)
-	replan := s.planBatchTaxonomy(context.Background(), m, kb, updates, "zh-CN", second)
+	replan, complete := s.planBatchTaxonomy(context.Background(), m, kb, updates, "zh-CN", second)
 	require.Len(t, replan, itemCount)
+	require.True(t, complete)
 	require.Equal(t, 3, m.count("wiki_taxonomy_plan"))
 	if reused, _ := second.Stats(); reused != 3 {
 		t.Fatalf("reused checkpoints = %d, want 3", reused)
 	}
 	require.Equal(t, plan, replan)
+}
+
+// A partial pass (a failed chunk) must report incomplete: the durable plan may
+// not be marked "taxonomy done", or the chunks that were never planned would be
+// skipped in every later round and their slugs would never be filed.
+func TestWikiTaxonomyPlanReportsIncompleteWhenAChunkFails(t *testing.T) {
+	const itemCount = wikiTaxonomyPlanChunkSize + 5 // exactly two chunks
+	updates := make(map[string][]SlugUpdate, itemCount)
+	for i := 0; i < itemCount; i++ {
+		slug := fmt.Sprintf("entity/e-%03d", i)
+		updates[slug] = []SlugUpdate{{
+			Slug: slug, Type: types.WikiPageTypeEntity, Item: extractedItem{Name: slug},
+		}}
+	}
+
+	m := newWikiPageRetryModel()
+	m.respond = func(_ context.Context, purpose, prompt string, _ int) (string, error) {
+		if purpose != "wiki_taxonomy_plan" {
+			return "", fmt.Errorf("unexpected purpose %q", purpose)
+		}
+		// The second chunk starts at item 60; fail only that one.
+		if strings.Contains(prompt, "e-060") {
+			return "", errors.New("provider exploded")
+		}
+		var sb strings.Builder
+		sb.WriteString(`{"assignments":[`)
+		first := true
+		for _, line := range strings.Split(prompt, "\n") {
+			const marker = "- slug: "
+			at := strings.Index(line, marker)
+			if at < 0 {
+				continue
+			}
+			slug := strings.TrimSpace(strings.Split(line[at+len(marker):], " |")[0])
+			if !first {
+				sb.WriteString(",")
+			}
+			first = false
+			fmt.Fprintf(&sb, `{"slug":%q,"path":["人物"]}`, slug)
+		}
+		sb.WriteString("]}")
+		return sb.String(), nil
+	}
+
+	s := &wikiIngestService{}
+	kb := &types.KnowledgeBase{ID: "kb-1"}
+	plan, complete := s.planBatchTaxonomy(t.Context(), m, kb, updates, "zh-CN", nil)
+	require.False(t, complete, "a failed chunk must leave the pass incomplete")
+	require.Len(t, plan, wikiTaxonomyPlanChunkSize,
+		"the planned chunk is still returned so its folders can be persisted")
+	require.Contains(t, plan, "entity/e-000")
+	require.NotContains(t, plan, "entity/e-060")
 }
 
 func TestFormatExistingTaxonomyForPrompt(t *testing.T) {

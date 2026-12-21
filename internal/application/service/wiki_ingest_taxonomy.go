@@ -34,6 +34,10 @@ type wikiTaxonomyItem struct {
 // raw output is content-addressed in cp, so a batch too large for one delivery
 // accumulates plans across retries instead of rerunning chunks 1..N every time.
 // cp may be nil (Lite/legacy/test paths), which degrades to "no cache".
+//
+// The second return value reports whether EVERY chunk was planned in this pass.
+// Callers use it to decide whether the durable plan may be marked "taxonomy done":
+// a partial pass must not, or later rounds would skip the chunks it never planned.
 func (s *wikiIngestService) planBatchTaxonomy(
 	ctx context.Context,
 	chatModel chat.Chat,
@@ -41,13 +45,14 @@ func (s *wikiIngestService) planBatchTaxonomy(
 	slugUpdates map[string][]SlugUpdate,
 	lang string,
 	cp *wikiStageCheckpoint,
-) map[string][]string {
+) (map[string][]string, bool) {
 	if kb == nil {
-		return nil
+		return nil, true
 	}
 	items := collectTaxonomyItems(slugUpdates)
 	if len(items) == 0 {
-		return nil
+		// Nothing to file: vacuously complete, so the marker can be set.
+		return nil, true
 	}
 
 	// Existing folders anchor reuse. Errors (e.g. a dialect without the query)
@@ -69,10 +74,16 @@ func (s *wikiIngestService) planBatchTaxonomy(
 
 	chunks := (len(items) + wikiTaxonomyPlanChunkSize - 1) / wikiTaxonomyPlanChunkSize
 	result := make(map[string][]string, len(items))
+	// complete only when every chunk was planned in this pass. A failed chunk or
+	// an expiring phase budget leaves it false, so the caller keeps the plan's
+	// TaxonomyDone marker unset and a later round re-runs the pass (its per-chunk
+	// checkpoints make that a resume, not a re-plan).
+	complete := true
 	for start, index := 0, 1; start < len(items); start, index = start+wikiTaxonomyPlanChunkSize, index+1 {
 		if err := ctx.Err(); err != nil {
 			logger.Warnf(ctx, "wiki ingest: taxonomy plan stopped after %d/%d chunks: %v",
 				index-1, chunks, err)
+			complete = false
 			break
 		}
 		end := start + wikiTaxonomyPlanChunkSize
@@ -112,6 +123,7 @@ func (s *wikiIngestService) planBatchTaxonomy(
 			if err != nil {
 				logger.Warnf(ctx, "wiki ingest: taxonomy plan chunk %d/%d (%d items) failed: %v",
 					index, chunks, len(chunk), err)
+				complete = false
 				continue
 			}
 			cp.Save(types.WikiStageTaxonomyPlan, hash, []byte(raw))
@@ -131,7 +143,7 @@ func (s *wikiIngestService) planBatchTaxonomy(
 			}
 		}
 	}
-	return result
+	return result, complete
 }
 
 // resolvePlannedFolders reifies the planner's per-slug paths into real

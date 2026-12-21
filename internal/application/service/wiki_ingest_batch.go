@@ -892,12 +892,12 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
 		if progress != nil {
 			taxonomyCp = progress.taxonomyCheckpoint(batchCtx, payload.KnowledgeID)
 		}
-		plan := s.planBatchTaxonomy(taxonomyCtx, chatModel, kb, slugUpdates, lang, taxonomyCp)
+		plan, taxonomyComplete := s.planBatchTaxonomy(taxonomyCtx, chatModel, kb, slugUpdates, lang, taxonomyCp)
 		taxonomyCp.Flush()
 		stopTaxonomy()
 		batchCtx.PlannedFolderID = s.resolvePlannedFolders(ctx, kb, plan)
 		if progress != nil {
-			progress.persistPlannedTaxonomy(ctx, pendingOps, batchCtx.PlannedFolderID)
+			progress.persistPlannedTaxonomy(ctx, pendingOps, batchCtx.PlannedFolderID, taxonomyComplete)
 		}
 	} else {
 		logger.Infof(ctx, "wiki ingest: directory plan already complete for KB %s; skipping taxonomy", payload.KnowledgeBaseID)

@@ -548,15 +548,20 @@ func (b *wikiProgressBatch) taxonomyDoneEverywhere(ops []WikiPendingOp) bool {
 }
 
 // persistPlannedTaxonomy writes the directory planner's slug → folder mapping
-// back into each document's frozen plan and marks it done. A later round that
-// skips Map can then skip Taxonomy too: Reduce finds the mapping in the plan.
+// back into each document's frozen plan, and marks the plan done only when the
+// pass actually planned EVERY chunk. A partial pass (a failed chunk, an expiring
+// budget) still persists the mappings it learned, but leaves TaxonomyDone unset
+// so a later round resumes the remaining chunks instead of skipping them forever.
 // Failures are warnings only; prepare() still applies the in-memory mapping to
-// this round's pages, and a later round simply re-plans (its per-chunk cache
-// makes that cheap).
+// this round's pages.
 func (b *wikiProgressBatch) persistPlannedTaxonomy(
-	ctx context.Context, ops []WikiPendingOp, planned map[string]string,
+	ctx context.Context, ops []WikiPendingOp, planned map[string]string, complete bool,
 ) {
-	if b == nil || b.repo == nil || len(planned) == 0 {
+	if b == nil || b.repo == nil {
+		return
+	}
+	if len(planned) == 0 && !complete {
+		// Nothing learned and nothing to mark: skip the write entirely.
 		return
 	}
 	for _, op := range ops {
@@ -576,7 +581,7 @@ func (b *wikiProgressBatch) persistPlannedTaxonomy(
 				durable.PlannedFolders[u.Slug] = folder
 			}
 		}
-		durable.TaxonomyDone = true
+		durable.TaxonomyDone = complete
 		raw, err := json.Marshal(durable)
 		if err != nil {
 			logger.Warnf(ctx, "wiki ingest: marshal planned folders for %s: %v", op.KnowledgeID, err)
