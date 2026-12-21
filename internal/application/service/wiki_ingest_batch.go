@@ -849,12 +849,13 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
 	}
 	// Directory suggestions are optional. Each chunk is checkpointed and gets its
 	// own call allowance, so a batch too large for one delivery accumulates
-	// planned folders across retries instead of restarting at chunk 1. The stage
-	// may use the whole remaining budget (up to its own cap) instead of a fixed
-	// third of it: a 20-chunk planning pass needs roughly 40 minutes, and shaving
-	// it to a fraction of the remainder is what left the plan permanently
-	// half-done while Reduce consumed the rest.
-	taxonomyCtx, stopTaxonomy := wikiPhaseContext(taxonomyCtx, wikiTaxonomyPhaseMax, 1)
+	// planned folders across retries instead of restarting at chunk 1. While the
+	// planner still shares this delivery with Reduce, it is capped to a share of
+	// the remaining time: a stalled planner must never prevent the Map outputs
+	// already produced from being committed as pages. (Giving the planner a whole
+	// delivery is stage 2 of the staged-pipeline work, where Taxonomy runs in its
+	// own round.)
+	taxonomyCtx, stopTaxonomy := wikiPhaseContext(taxonomyCtx, wikiTaxonomyPhaseMax, 3)
 	var taxonomyCp *wikiStageCheckpoint
 	if progress != nil {
 		taxonomyCp = progress.taxonomyCheckpoint(batchCtx, payload.KnowledgeID)

@@ -36,15 +36,15 @@ func TestWikiStageBudgetsUseTheDeliveryDeadline(t *testing.T) {
 	require.Greater(t, time.Until(mapEnd), 55*time.Minute,
 		"Map must not hold back minutes for later stages")
 
-	// Taxonomy may use the remaining budget up to its own cap instead of a third.
+	// Taxonomy still leaves a share of the remaining time for Reduce: while the
+	// planner shares the delivery, a stalled planner must not starve the pages.
 	taxBase, taxCancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer taxCancel()
-	taxBaseEnd, _ := taxBase.Deadline()
-	taxCtx, stopTax := wikiPhaseContext(taxBase, wikiTaxonomyPhaseMax, 1)
+	taxCtx, stopTax := wikiPhaseContext(taxBase, wikiTaxonomyPhaseMax, 3)
 	defer stopTax()
 	taxEnd, _ := taxCtx.Deadline()
-	require.WithinDuration(t, taxBaseEnd, taxEnd, 2*time.Second,
-		"the stage uses the remaining budget up to its cap, not a fraction of it")
+	require.WithinDuration(t, time.Now().Add(time.Minute), taxEnd, 2*time.Second,
+		"taxonomy takes at most a third of the remaining delivery")
 }
 
 func TestWikiIngestTimeoutAndClaimRecovery(t *testing.T) {
