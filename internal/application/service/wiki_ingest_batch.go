@@ -363,7 +363,7 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
 	// a document with all pages applied as a partial failure.
 	settlementCtx, stopSettlement := wikiSettlementContext(ctx)
 	defer stopSettlement()
-	ctx, stopWork := wikiWorkContext(ctx, 30*time.Second, 10)
+	ctx, stopWork := wikiWorkContext(ctx, wikiStageTailReserve, 20)
 	defer stopWork()
 
 	// A soft-deleted tenant owns no reachable workspace anymore; its KBs and
@@ -646,10 +646,11 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
 	rateLimited := false
 
 	// A slow extract must leave time to prepare, publish and settle its
-	// completed siblings. Only Map shares this earlier deadline.
-	// Short deliveries need at least as much time for SQL and Reduce as
-	// for extraction. On long deliveries reserve at most ten minutes.
-	mapWork, finishMap := wikiWorkContext(ctx, 10*time.Minute, 2)
+	// completed siblings: only the small tail reserve is held back. Stage
+	// execution �?here Map �?gets the rest of the delivery, so a large document
+	// can finish extraction in one round instead of being cut off mid-pass and
+	// re-run next round.
+	mapWork, finishMap := wikiWorkContext(ctx, wikiStageTailReserve, 20)
 	defer finishMap()
 	eg, mapCtx := errgroup.WithContext(mapWork)
 	eg.SetLimit(mapParallel) // Map phase limit (configurable via WikiConfig)
@@ -846,13 +847,14 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
 		taxonomyCtx = progress.meter(ctx, contributors...)
 		progress.stage = "saving the document plan"
 	}
-	// Directory suggestions are optional. Bound them separately so a stalled
-	// planner cannot prevent all completed Map outputs from being committed.
-	// Each chunk is checkpointed and gets its own call allowance, so a batch too
-	// large for one delivery accumulates planned folders across retries instead
-	// of restarting at chunk 1 (the old shared 2-minute pass deadline could not
-	// fit more than one chunk of a large batch).
-	taxonomyCtx, stopTaxonomy := wikiPhaseContext(taxonomyCtx, wikiTaxonomyPhaseMax, 3)
+	// Directory suggestions are optional. Each chunk is checkpointed and gets its
+	// own call allowance, so a batch too large for one delivery accumulates
+	// planned folders across retries instead of restarting at chunk 1. The stage
+	// may use the whole remaining budget (up to its own cap) instead of a fixed
+	// third of it: a 20-chunk planning pass needs roughly 40 minutes, and shaving
+	// it to a fraction of the remainder is what left the plan permanently
+	// half-done while Reduce consumed the rest.
+	taxonomyCtx, stopTaxonomy := wikiPhaseContext(taxonomyCtx, wikiTaxonomyPhaseMax, 1)
 	var taxonomyCp *wikiStageCheckpoint
 	if progress != nil {
 		taxonomyCp = progress.taxonomyCheckpoint(batchCtx, payload.KnowledgeID)

@@ -212,6 +212,17 @@ return 0
 	// stops the task from being cancelled before the Reduce phase runs.
 	wikiIngestTaskTimeout = 4 * time.Hour
 
+	// wikiStageTailReserve is the only slice of the delivery deadline held back
+	// from the running stage: it covers claim release, settle and terminal
+	// accounting (wikiSettlementContext adds the grace on top). The former fixed
+	// reservations �?ten minutes held back from Map so Reduce could run, and one
+	// third of the remaining time for taxonomy �?starved the stage that actually
+	// needed the time: a large document's Map could not finish inside the
+	// delivery, the round ended, and the next round had to redo Map. Let the
+	// stage in flight use the budget, and let later stages run in the following
+	// delivery; the checkpoints make that resumption cheap.
+	wikiStageTailReserve = 30 * time.Second
+
 	// wikiDeletedKeyPrefix is the Redis key prefix for "recently deleted
 	// knowledge" tombstones. Key: wiki:deleted:{kbID}:{knowledgeID}. Written
 	// by cleanupWikiOnKnowledgeDelete so that any wiki_ingest task still in
@@ -2262,9 +2273,10 @@ const wikiTaxonomyPlanChunkSize = 60
 // wikiTaxonomyPhaseMax bounds the WHOLE directory-planning pass of one delivery
 // (chunks plus the folder-similarity embedding). The former 2-minute cap could
 // not fit more than one chunk of a large batch, so every chunk after the first
-// hit `context deadline exceeded`. The caller still shrinks it to a fraction of
-// the delivery's remaining budget, and each completed chunk is cached, so a very
-// large batch converges across deliveries instead of rerunning from chunk 1.
+// hit `context deadline exceeded`. The caller passes it as the stage cap (the
+// pass may use the remaining delivery budget up to it), and each completed chunk
+// is cached, so a very large batch converges across deliveries instead of
+// rerunning from chunk 1.
 const wikiTaxonomyPhaseMax = 20 * time.Minute
 
 // wikiTaxonomyChunkTimeout bounds ONE planning chunk call. Per-chunk (instead of

@@ -16,6 +16,37 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// Stage execution gets the delivery budget minus only the small tail reserve:
+// neither Map nor taxonomy may shave a fixed slice off the running stage, which
+// is what used to cut a large document's Map pass short and force a re-run.
+func TestWikiStageBudgetsUseTheDeliveryDeadline(t *testing.T) {
+	delivery, cancel := context.WithTimeout(t.Context(), time.Hour)
+	defer cancel()
+	deliveryEnd, _ := delivery.Deadline()
+
+	work, stopWork := wikiWorkContext(delivery, wikiStageTailReserve, 20)
+	defer stopWork()
+	workEnd, _ := work.Deadline()
+	require.WithinDuration(t, deliveryEnd.Add(-wikiStageTailReserve), workEnd, 2*time.Second)
+
+	mapWork, stopMap := wikiWorkContext(work, wikiStageTailReserve, 20)
+	defer stopMap()
+	mapEnd, _ := mapWork.Deadline()
+	require.WithinDuration(t, workEnd.Add(-wikiStageTailReserve), mapEnd, 2*time.Second)
+	require.Greater(t, time.Until(mapEnd), 55*time.Minute,
+		"Map must not hold back minutes for later stages")
+
+	// Taxonomy may use the remaining budget up to its own cap instead of a third.
+	taxBase, taxCancel := context.WithTimeout(t.Context(), 3*time.Minute)
+	defer taxCancel()
+	taxBaseEnd, _ := taxBase.Deadline()
+	taxCtx, stopTax := wikiPhaseContext(taxBase, wikiTaxonomyPhaseMax, 1)
+	defer stopTax()
+	taxEnd, _ := taxCtx.Deadline()
+	require.WithinDuration(t, taxBaseEnd, taxEnd, 2*time.Second,
+		"the stage uses the remaining budget up to its cap, not a fraction of it")
+}
+
 func TestWikiIngestTimeoutAndClaimRecovery(t *testing.T) {
 	for _, bad := range []string{"", "-1s", "250ms", "999h", "wrong"} {
 		t.Setenv("WEKNORA_WIKI_INGEST_TIMEOUT", bad)
