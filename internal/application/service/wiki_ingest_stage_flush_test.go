@@ -1,4 +1,4 @@
-package service
+﻿package service
 
 import (
 	"context"
@@ -64,7 +64,7 @@ func TestWikiCitationBatchCheckpointsFlushPerBatch(t *testing.T) {
 	got2, _, called2 := (&wikiIngestService{}).classifyChunkCitations(
 		ctx, m2, entities, nil, chunks, "Chinese", batchCtx, second)
 	require.Equal(t, 2, called2)
-	require.Len(t, m2.promptsFor("wiki_chunk_citation"), 1,
+	require.Len(t, m2.captured("wiki_chunk_citation"), 1,
 		"only the missing batch may reach the model on a retry")
 	require.Equal(t, []string{"chunk-one", "chunk-two"}, got2["entity/alpha"])
 }
@@ -155,5 +155,5 @@ func TestWikiPass0SegmentCheckpointsFlushPerSegment(t *testing.T) {
 	require.NoError(t, err, "a single failed sibling segment must not fail the document")
 	require.Len(t, repo.stored, 1,
 		"the extracted segment must be durable before the failing sibling runs")
-	require.Len(t, m.promptsFor("wiki_candidate_slug"), 2)
+	require.Len(t, m.captured("wiki_candidate_slug"), 2)
 }
