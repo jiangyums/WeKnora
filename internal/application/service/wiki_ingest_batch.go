@@ -833,6 +833,22 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
 	// planning and Reduce lock by slug.
 	slugUpdates = s.remapSlugUpdatesByIdentity(ctx, payload.KnowledgeBaseID, slugUpdates, batchCtx)
 
+	// Whether this round ran Map at all decides the Taxonomy budget below. It
+	// must be captured BEFORE persistMapStates() freezes this round's artifact
+	// (otherwise restored() would report "Map skipped" for a round that just ran
+	// it). A round that skipped every document's Map hands the remaining budget
+	// to Taxonomy; a round that just mapped keeps the planner's cap small enough
+	// to leave room for the pages it produced.
+	roundRanMap := false
+	if progress != nil {
+		for _, op := range pendingOps {
+			if !progress.restored(op) {
+				roundRanMap = true
+				break
+			}
+		}
+	}
+
 	// Freeze each document's Map artifact now, before Taxonomy and Reduce. The
 	// durable plan is what lets a later delivery skip Map entirely: a round that
 	// dies in Taxonomy or Reduce then resumes from the plan instead of walking
@@ -865,17 +881,8 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
 	// batch already has a frozen plan (this round did no Map work), Taxonomy is
 	// the only stage before Reduce and may use the remaining budget up to its cap.
 	taxonomyDivisor := 3
-	if progress != nil && len(pendingOps) > 0 {
-		restoredAll := true
-		for _, op := range pendingOps {
-			if !progress.restored(op) {
-				restoredAll = false
-				break
-			}
-		}
-		if restoredAll {
-			taxonomyDivisor = 1
-		}
+	if progress != nil && len(pendingOps) > 0 && !roundRanMap {
+		taxonomyDivisor = 1
 	}
 	taxonomyCtx, stopTaxonomy := wikiPhaseContext(taxonomyCtx, wikiTaxonomyPhaseMax, taxonomyDivisor)
 	var taxonomyCp *wikiStageCheckpoint
