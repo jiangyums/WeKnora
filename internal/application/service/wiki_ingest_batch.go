@@ -1821,7 +1821,7 @@ func (s *wikiIngestService) mapOneDocument(
 		logger.Warnf(ctx, "wiki ingest: pass 0 failed for %s (%v) — falling back to legacy extractor", knowledgeID, err)
 		pass0Failed = true
 		extractedEntities, extractedConcepts, slugItems, err = s.extractEntitiesAndConceptsNoUpsert(
-			ctx, chatModel, payload.KnowledgeBaseID, segments, lang, oldPageSlugs, batchCtx,
+			ctx, chatModel, payload.KnowledgeBaseID, segments, lang, oldPageSlugs, batchCtx, cp,
 		)
 		if err != nil {
 			logger.Warnf(ctx, "wiki ingest: legacy fallback also failed for %s: %v", knowledgeID, err)
@@ -2209,6 +2209,7 @@ func (s *wikiIngestService) extractEntitiesAndConceptsNoUpsert(
 	lang string,
 	oldPageSlugs map[string]bool,
 	batchCtx *WikiBatchContext,
+	cp *wikiStageCheckpoint,
 ) ([]extractedItem, []extractedItem, map[string]extractedItem, error) {
 	prevSlugsText := formatPreviousSlugs(oldPageSlugs)
 	extractionInstructions := ""
@@ -2248,7 +2249,7 @@ func (s *wikiIngestService) extractEntitiesAndConceptsNoUpsert(
 	// safe default — the LLM merge call simply doesn't get a candidate
 	// list and the items pass through unchanged.
 	entities, concepts = s.deduplicateExtractedBatch(
-		ctx, chatModel, kbID, entities, concepts, batchCtx,
+		ctx, chatModel, kbID, entities, concepts, batchCtx, cp,
 	)
 
 	slugItems := make(map[string]extractedItem, len(entities)+len(concepts))

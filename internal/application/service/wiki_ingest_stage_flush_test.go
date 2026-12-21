@@ -153,6 +153,34 @@ func TestWikiStageInputHashChangesWithPreviousSlugs(t *testing.T) {
 		"adding previously-written slugs must change the checkpoint key")
 }
 
+func TestWikiDedupCheckpointsReuseTheMergeDecision(t *testing.T) {
+	s, _, _, m, _ := newMeteredWikiBatch(t, nil)
+	ctx := t.Context()
+	repo := &stageCheckpointFakeRepo{}
+	claim := stageCheckpointClaim()
+	cp := newWikiStageCheckpoint(ctx, repo, claim)
+
+	m.respond = func(_ context.Context, purpose, _ string, _ int) (string, error) {
+		if purpose != "wiki_deduplication" {
+			return "", errors.New("unexpected purpose " + purpose)
+		}
+		return `{"merges":{"entity/alpha-doc":"entity/alpha"}}`, nil
+	}
+	entities := []extractedItem{{Name: "Alpha 资料", Slug: "entity/alpha-doc"}}
+	got, _ := s.deduplicateExtractedBatch(ctx, m, "kb-1", entities, nil, nil, cp)
+	require.Equal(t, 1, m.count("wiki_deduplication"))
+	require.Len(t, repo.stored, 1, "the merge decision must be durable right away")
+
+	// Second delivery: a fresh handle over the same inputs reuses the decision.
+	m2 := newWikiPageRetryModel()
+	m2.respond = m.respond
+	second := newWikiStageCheckpoint(ctx, repo, claim)
+	got2, _ := s.deduplicateExtractedBatch(ctx, m2, "kb-1", entities, nil, nil, second)
+	require.Zero(t, m2.count("wiki_deduplication"),
+		"the merge decision must not be re-asked when the input is unchanged")
+	require.Equal(t, got, got2)
+}
+
 func TestWikiPass0SegmentCheckpointsFlushPerSegment(t *testing.T) {
 	ctx := t.Context()
 	repo := &stageCheckpointFakeRepo{}

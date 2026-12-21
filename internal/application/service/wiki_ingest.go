@@ -2694,6 +2694,7 @@ func (s *wikiIngestService) deduplicateExtractedBatch(
 	kbID string,
 	entities, concepts []extractedItem,
 	batchCtx *WikiBatchContext,
+	cp *wikiStageCheckpoint,
 ) ([]extractedItem, []extractedItem) {
 	if len(entities) == 0 && len(concepts) == 0 {
 		return entities, concepts
@@ -2838,22 +2839,37 @@ func (s *wikiIngestService) deduplicateExtractedBatch(
 		return stabilize()
 	}
 
-	dedupeJSON, err := s.generateWithTemplate(ctx, chatModel, agent.WikiDeduplicationPrompt, map[string]string{
-		"Candidates": candBuf.String(),
-	})
-	if err != nil {
-		logger.Warnf(ctx, "wiki ingest: deduplication LLM call failed: %v", err)
-		return stabilize()
-	}
-
-	dedupeJSON = cleanLLMJSON(dedupeJSON)
-
+	// The merge decision is content-addressed like every other Map sub-stage:
+	// the candidate block is the call's whole input, so a re-delivery that
+	// produces the same candidates reuses the decision instead of re-asking the
+	// model (and instead of silently falling back to "merge nothing").
+	params := map[string]string{"Candidates": candBuf.String()}
+	hash := wikiStageInputHash(agent.WikiDeduplicationPrompt, params)
 	var dedupeResult struct {
 		Merges map[string]string `json:"merges"`
 	}
-	if err := json.Unmarshal([]byte(dedupeJSON), &dedupeResult); err != nil {
-		logger.Warnf(ctx, "wiki ingest: failed to parse dedup JSON: %v\nRaw: %s", err, dedupeJSON)
-		return stabilize()
+	cached, ok := cp.Get(types.WikiStageDedup, hash)
+	if ok {
+		if err := json.Unmarshal([]byte(cleanLLMJSON(string(cached))), &dedupeResult); err != nil {
+			ok = false // corrupt row: recompute rather than fail the merge
+		}
+	}
+	if !ok {
+		dedupeJSON, err := s.generateWithTemplate(ctx, chatModel, agent.WikiDeduplicationPrompt, params)
+		if err != nil {
+			logger.Warnf(ctx, "wiki ingest: deduplication LLM call failed: %v", err)
+			return stabilize()
+		}
+		dedupeJSON = cleanLLMJSON(dedupeJSON)
+		if err := json.Unmarshal([]byte(dedupeJSON), &dedupeResult); err != nil {
+			logger.Warnf(ctx, "wiki ingest: failed to parse dedup JSON: %v\nRaw: %s", err, dedupeJSON)
+			return stabilize()
+		}
+		// Cache only parseable decisions so a malformed reply stays re-attemptable
+		// (possibly on a different pool model), and persist it right away so a
+		// later failure cannot cost this merge.
+		cp.Save(types.WikiStageDedup, hash, []byte(dedupeJSON))
+		cp.Flush()
 	}
 
 	validMerge := func(srcSlug, dstSlug string) bool {

@@ -110,6 +110,10 @@ const (
 	// 输出缓存。规划面向整批文档，但缓存行按文档身份落库，键由输入哈希决定，
 	// 因此同一批重投时已规划过的 chunk 直接命中、只补未完成的部分。
 	WikiStageTaxonomyPlan = "taxonomy_plan"
+	// WikiStageDedup 是去重合并（WikiDeduplicationPrompt）的输出缓存。它是 Map
+	// 里唯一没有缓存的 LLM 子阶段，失败会静默降级为"不合并"（重复页因此变多），
+	// 缓存后重跑可复用同一份合并决定。
+	WikiStageDedup = "dedupe"
 )
 
 // WikiIngestStageCheckpoint 是 Map 内部单个阶段调用的内容寻址缓存行：以输入哈希

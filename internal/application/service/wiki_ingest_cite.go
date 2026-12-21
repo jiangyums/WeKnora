@@ -152,7 +152,7 @@ func (s *wikiIngestService) extractCandidateSlugs(
 	}
 
 	entities, concepts = s.deduplicateExtractedBatch(
-		ctx, chatModel, kbID, entities, concepts, batchCtx,
+		ctx, chatModel, kbID, entities, concepts, batchCtx, cp,
 	)
 
 	slugItems := make(map[string]extractedItem, len(entities)+len(concepts))
