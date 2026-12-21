@@ -25,13 +25,20 @@ func TestWikiTaxonomyPlanChunksAreCheckpointed(t *testing.T) {
 		}}
 	}
 
+	s := &wikiIngestService{}
+	kb := &types.KnowledgeBase{ID: "kb-1"}
+	repo := &stageCheckpointFakeRepo{}
+	claim := stageCheckpointClaim()
+
 	m := newWikiPageRetryModel()
+	var rowsBeforeCall []int // checkpoint rows already persisted when each chunk call started
 	// Answer each chunk with one assignment per slug it was given, so a reused
 	// chunk produces exactly the same map as a freshly planned one.
 	m.respond = func(_ context.Context, purpose, prompt string, _ int) (string, error) {
 		if purpose != "wiki_taxonomy_plan" {
 			return "", fmt.Errorf("unexpected purpose %q", purpose)
 		}
+		rowsBeforeCall = append(rowsBeforeCall, len(repo.stored))
 		var sb strings.Builder
 		sb.WriteString(`{"assignments":[`)
 		first := true
@@ -52,17 +59,16 @@ func TestWikiTaxonomyPlanChunksAreCheckpointed(t *testing.T) {
 		return sb.String(), nil
 	}
 
-	s := &wikiIngestService{}
-	kb := &types.KnowledgeBase{ID: "kb-1"}
-	repo := &stageCheckpointFakeRepo{}
-	claim := stageCheckpointClaim()
-
 	// First delivery: every chunk calls the model and is cached as it completes.
+	// The first chunk must already be on disk before the second one starts, so a
+	// hard interruption between chunks keeps everything planned so far.
 	first := newWikiStageCheckpoint(context.Background(), repo, claim)
 	plan := s.planBatchTaxonomy(context.Background(), m, kb, updates, "zh-CN", first)
 	first.Flush()
 	require.Len(t, plan, itemCount)
 	require.Equal(t, 3, m.count("wiki_taxonomy_plan"))
+	require.Equal(t, []int{0, 1, 2}, rowsBeforeCall,
+		"each chunk must see the previously planned chunks already persisted")
 	if _, saved := first.Stats(); saved != 3 {
 		t.Fatalf("saved checkpoints = %d, want 3", saved)
 	}

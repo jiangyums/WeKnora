@@ -115,6 +115,10 @@ func (s *wikiIngestService) planBatchTaxonomy(
 				continue
 			}
 			cp.Save(types.WikiStageTaxonomyPlan, hash, []byte(raw))
+			// 落盘放在每个 chunk 之后，而不是整段规划结束之后：一次大规划可以跨很多分钟，
+			// 期间硬中断（重启/OOM/被杀）如果只靠内存缓冲，会把已经规划好的 chunk 全部丢掉，
+			// 下次重投就得从 chunk 1 重算。每 chunk 一次小事务，比重新规划所有 chunk 便宜得多。
+			cp.Flush()
 			logger.Infof(ctx, "wiki ingest: taxonomy plan chunk %d/%d (%d items) planned",
 				index, chunks, len(chunk))
 		}
