@@ -83,6 +83,24 @@ type modelPoolSlot struct {
 	keyFP string
 }
 
+// modelPoolAttemptTimeoutKey carries an optional per-slot attempt deadline.
+// Each retry on a fresh slot gets its own full budget instead of inheriting
+// what is left of the previous slot's attempt, while the caller's context
+// still caps the logical call as a whole.
+type modelPoolAttemptTimeoutKey struct{}
+
+func withModelPoolAttemptTimeout(ctx context.Context, timeout time.Duration) context.Context {
+	if timeout <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, modelPoolAttemptTimeoutKey{}, timeout)
+}
+
+func modelPoolAttemptTimeoutFrom(ctx context.Context) time.Duration {
+	v, _ := ctx.Value(modelPoolAttemptTimeoutKey{}).(time.Duration)
+	return v
+}
+
 // modelPoolExcludedKey carries the slot IDs one logical call must avoid after a
 // failed attempt, so its in-call retries land on DIFFERENT slots instead of
 // hammering the same (possibly dying) one again.
@@ -465,6 +483,9 @@ type modelPoolChat struct {
 	tenantID  uint64
 	requested *types.Model
 	slots     []modelPoolSlot
+	// buildSlotClient overrides buildSlotChat in tests; production leaves it
+	// nil and builds the real provider client for each slot.
+	buildSlotClient func(context.Context, modelPoolSlot) (chat.Chat, error)
 }
 
 func (p *modelPoolChat) GetModelID() string   { return p.requested.ID }
@@ -509,6 +530,13 @@ func (s *modelService) useModelPool(ctx context.Context, tenantID uint64) bool {
 		return false
 	}
 	return true
+}
+
+func (p *modelPoolChat) slotChat(ctx context.Context, slot modelPoolSlot) (chat.Chat, error) {
+	if p.buildSlotClient != nil {
+		return p.buildSlotClient(ctx, slot)
+	}
+	return p.buildSlotChat(ctx, slot)
 }
 
 func (p *modelPoolChat) buildSlotChat(ctx context.Context, slot modelPoolSlot) (chat.Chat, error) {
@@ -575,11 +603,11 @@ func (p *modelPoolChat) prepare(ctx context.Context) (modelPoolSlot, chat.Chat, 
 	}
 	logger.Infof(ctx, "[ModelPool] tenant=%d slot=%s model=%s name=%s key_fp=%s",
 		p.tenantID, slot.slotID, slot.model.ID, slot.model.Name, slot.keyFP)
-	c, err := p.buildSlotChat(ctx, slot)
+	c, err := p.slotChat(ctx, slot)
 	if err != nil {
 		release()
 		obsCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-		p.observe(obsCtx, slot, true, err)
+		p.observe(obsCtx, slot, true, err, true)
 		cancel()
 		return slot, nil, true, func() {}, err
 	}
@@ -587,13 +615,17 @@ func (p *modelPoolChat) prepare(ctx context.Context) (modelPoolSlot, chat.Chat, 
 }
 
 // observe records the outcome of a pooled call. Success clears strikes; any
-// failure — including a 429 (quota/rate limit) — backs the slot off on an
+// slot failure — including a 429 (quota/rate limit) and a per-slot attempt
+// timeout while the caller is still waiting — backs the slot off on an
 // exponential ladder (1m..2h, cap). We deliberately do NOT park a 429'd slot
 // until a fixed daily boundary: that over-parked keys whose reset was seconds
 // or a couple of hours away (e.g. a provider saying "retry in 14s"), needlessly
 // sidelining usable capacity. A short-lived throttle now recovers in minutes; a
 // spent daily quota backs off (capped) until the provider frees the key again.
-func (p *modelPoolChat) observe(ctx context.Context, slot modelPoolSlot, pooled bool, err error) {
+//
+// slotFailed is false when the logical call itself was cancelled or hit its
+// own deadline: there is nothing to learn about the slot then.
+func (p *modelPoolChat) observe(ctx context.Context, slot modelPoolSlot, pooled bool, err error, slotFailed bool) {
 	if !pooled || p.svc.rdb == nil || ctx.Err() != nil {
 		return
 	}
@@ -601,39 +633,53 @@ func (p *modelPoolChat) observe(ctx context.Context, slot modelPoolSlot, pooled 
 		resetModelPoolSlot(ctx, p.svc.rdb, p.tenantID, slot.slotID)
 		return
 	}
-	status := httpStatusFromErr(err)
-	switch {
-	case errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
-		// Caller-side cancellation: nothing to learn about this slot.
-	default:
-		backoff, strikes := tripModelPoolSlot(ctx, p.svc.rdb, p.tenantID, slot.slotID)
-		logger.Warnf(ctx, "[ModelPool] slot=%s model=%s key_fp=%s failed status=%d backoff=%s strikes=%d err=%v",
-			slot.slotID, slot.model.Name, slot.keyFP, status, backoff.Round(time.Second), strikes, err)
+	if !slotFailed {
+		return
 	}
+	status := httpStatusFromErr(err)
+	backoff, strikes := tripModelPoolSlot(ctx, p.svc.rdb, p.tenantID, slot.slotID)
+	logger.Warnf(ctx, "[ModelPool] slot=%s model=%s name=%s key_fp=%s failed status=%d backoff=%s strikes=%d err=%v",
+		slot.slotID, slot.model.ID, slot.model.Name, slot.keyFP, status, backoff.Round(time.Second), strikes, err)
 }
 
 // observeDetached runs observe on a context that survives caller cancellation
 // so a terminal failure still backs off the slot.
-func (p *modelPoolChat) observeDetached(ctx context.Context, slot modelPoolSlot, pooled bool, err error) {
+func (p *modelPoolChat) observeDetached(ctx context.Context, slot modelPoolSlot, pooled bool, err error, slotFailed bool) {
 	obsCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer cancel()
-	p.observe(obsCtx, slot, pooled, err)
+	p.observe(obsCtx, slot, pooled, err, slotFailed)
+}
+
+// poolSlotFailed reports whether an attempt error is a failure of the selected
+// slot rather than the caller giving up. A per-slot attempt deadline that fires
+// while the parent context is still live is the slot's fault (e.g. a hung
+// gateway), so it must be backed off and retried on another slot just like a
+// 5xx. Only an already-ended parent context (or an explicit cancellation that
+// did not come from a slot timeout) is caller-side.
+func poolSlotFailed(parent context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	if parent.Err() != nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	// DeadlineExceeded with a live parent is either our per-slot attempt
+	// deadline or an inner provider timeout; both mean this slot failed.
+	return true
 }
 
 // poolSlotRetryable reports whether a slot's failure should send the call to
 // another slot instead of surfacing the error. Only pooled attempts qualify.
-func poolSlotRetryable(err error) bool {
-	if err == nil {
+func poolSlotRetryable(err error, slotFailed bool) bool {
+	if err == nil || !slotFailed {
 		return false
 	}
-	// Never fail over on caller cancellation/deadline: replaying elsewhere
-	// would burn another slot on a call nobody is waiting for any more.
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return false
-	}
-	// Any other failure — HTTP status, governance circuit, or a local
-	// config/transport error with no HTTP status (e.g. a bad base_url failing
-	// the SSRF check) — must not fail the logical call: try the next ready key.
+	// Any slot failure — HTTP status, governance circuit, a local
+	// config/transport error, or a per-slot timeout while the caller still
+	// waits — must not fail the logical call: try the next ready key.
 	return true
 }
 
@@ -641,6 +687,7 @@ func (p *modelPoolChat) Chat(
 	ctx context.Context, messages []chat.Message, opts *chat.ChatOptions,
 ) (*types.ChatResponse, error) {
 	var lastErr error
+	attemptTimeout := modelPoolAttemptTimeoutFrom(ctx)
 	// failedSlots accumulates the slot IDs that already failed inside THIS
 	// logical call; each retry excludes them so the attempts spread across
 	// distinct slots instead of re-hitting the same (possibly dying) one.
@@ -663,22 +710,37 @@ func (p *modelPoolChat) Chat(
 			release()
 			return resp, callErr
 		}
-		resp, callErr := client.Chat(types.WithModelSlot(ctx, slot.identity()), messages, opts)
-		release()
-		p.observeDetached(ctx, slot, true, callErr)
-		if pooled {
-			// Remember the failed slot so the next attempt avoids it.
-			failedSlots[slot.slotID] = struct{}{}
+		// Each slot attempt gets its own deadline (when the caller configured
+		// one), so switching slots restarts the clock instead of inheriting a
+		// sliver left by a hung previous slot. The parent ctx still caps the
+		// logical call as a whole.
+		attemptCtx := ctx
+		stopAttempt := func() {}
+		if attemptTimeout > 0 {
+			attemptCtx, stopAttempt = context.WithTimeout(ctx, attemptTimeout)
 		}
+		resp, callErr := client.Chat(types.WithModelSlot(attemptCtx, slot.identity()), messages, opts)
+		attemptTimedOut := attemptTimeout > 0 && errors.Is(attemptCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+		stopAttempt()
+		release()
+		slotFailed := poolSlotFailed(ctx, callErr)
+		p.observeDetached(ctx, slot, true, callErr, slotFailed)
 		if callErr == nil {
 			return resp, nil
 		}
+		// Remember the failed slot so the next attempt avoids it.
+		failedSlots[slot.slotID] = struct{}{}
 		lastErr = callErr
-		if !poolSlotRetryable(callErr) || attempt == modelPoolMaxAttempts-1 {
+		if !poolSlotRetryable(callErr, slotFailed) || attempt == modelPoolMaxAttempts-1 {
 			return resp, callErr
 		}
-		logger.Warnf(ctx, "[ModelPool] slot=%s failed, retrying another slot (%d/%d): %v",
-			slot.slotID, attempt+1, modelPoolMaxAttempts, callErr)
+		if attemptTimedOut {
+			logger.Warnf(ctx, "[ModelPool] slot=%s timed out after %s, retrying another slot (%d/%d)",
+				slot.slotID, attemptTimeout, attempt+1, modelPoolMaxAttempts)
+		} else {
+			logger.Warnf(ctx, "[ModelPool] slot=%s failed, retrying another slot (%d/%d): %v",
+				slot.slotID, attempt+1, modelPoolMaxAttempts, callErr)
+		}
 	}
 	return nil, lastErr
 }
@@ -687,7 +749,15 @@ func (p *modelPoolChat) ChatStream(
 	ctx context.Context, messages []chat.Message, opts *chat.ChatOptions,
 ) (<-chan types.StreamResponse, error) {
 	var lastErr error
+	failedSlots := make(map[string]struct{})
 	for attempt := 0; attempt < modelPoolMaxAttempts; attempt++ {
+		if attempt > 0 && len(failedSlots) > 0 {
+			ids := make([]string, 0, len(failedSlots))
+			for id := range failedSlots {
+				ids = append(ids, id)
+			}
+			ctx = withModelPoolExcludedSlots(ctx, ids)
+		}
 		slot, client, pooled, release, err := p.prepare(ctx)
 		if err != nil {
 			return nil, err
@@ -695,14 +765,18 @@ func (p *modelPoolChat) ChatStream(
 		ch, err := client.ChatStream(types.WithModelSlot(ctx, slot.identity()), messages, opts)
 		if err == nil && ch == nil {
 			release()
-			p.observeDetached(ctx, slot, pooled, nil)
+			p.observeDetached(ctx, slot, pooled, nil, false)
 			return nil, nil
 		}
 		if err != nil {
 			release()
-			p.observeDetached(ctx, slot, pooled, err)
+			slotFailed := poolSlotFailed(ctx, err)
+			p.observeDetached(ctx, slot, pooled, err, slotFailed)
 			lastErr = err
-			if !pooled || !poolSlotRetryable(err) || attempt == modelPoolMaxAttempts-1 {
+			if pooled {
+				failedSlots[slot.slotID] = struct{}{}
+			}
+			if !pooled || !poolSlotRetryable(err, slotFailed) || attempt == modelPoolMaxAttempts-1 {
 				return nil, err
 			}
 			logger.Warnf(ctx, "[ModelPool] stream slot=%s failed to start, retrying another slot (%d/%d): %v",
@@ -717,7 +791,7 @@ func (p *modelPoolChat) ChatStream(
 			var callErr error
 			defer func() {
 				release()
-				p.observeDetached(ctx, slot, pooled, callErr)
+				p.observeDetached(ctx, slot, pooled, callErr, poolSlotFailed(ctx, callErr))
 			}()
 			for ev := range ch {
 				if callErr == nil && ev.StreamCause != nil {

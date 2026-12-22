@@ -117,6 +117,7 @@ func (s *wikiIngestService) planBatchTaxonomy(
 				index, chunks, len(chunk))
 		} else {
 			chunkCtx, stopChunk := wikiChildContext(ctx, wikiTaxonomyChunkTimeout)
+			chunkCtx = withModelPoolAttemptTimeout(chunkCtx, wikiTaxonomySlotAttemptTimeout)
 			var err error
 			raw, err = s.generateWithTemplate(chunkCtx, chatModel, agent.WikiTaxonomyPlanPrompt, params)
 			stopChunk()

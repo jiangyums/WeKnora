@@ -2284,6 +2284,12 @@ const wikiTaxonomyPhaseMax = 20 * time.Minute
 // chunks already planned are checkpointed and skipped on the next delivery.
 const wikiTaxonomyChunkTimeout = 5 * time.Minute
 
+// wikiTaxonomySlotAttemptTimeout bounds ONE provider-slot attempt inside a
+// planning chunk. A healthy chunk takes 20-35s; 2 minutes leaves ample room
+// while ensuring a hung gateway is abandoned, backed off and retried on the
+// next slot with a fresh clock instead of consuming the chunk's whole budget.
+const wikiTaxonomySlotAttemptTimeout = 2 * time.Minute
+
 const wikiTaxonomyEmptyTreeHint = "(none yet — this knowledge base has no folders, design a fresh directory)"
 
 type wikiTaxonomyNode struct {
