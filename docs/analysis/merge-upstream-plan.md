@@ -2,33 +2,34 @@
 
 - 任务：T-20261222-004
 - 当前分支：`feat/pipeline-stages`
-- 当前 HEAD：`267085968`（2026-12-22 17:16:20 +0800，`test(wiki): assert stage handoff by page writes, not editor calls`）
-- 上游：`upstream/main` = `291ca9f57`（2026-12-22 11:38:10 +0800）
+- 当前 HEAD：`2c1123120`（2026-12-22 19:14:12 +0800，`docs(analysis): add upstream async task and concurrency governance reference`）
+- 上游：`upstream/main` = `291ca9f57`（2026-12-22 11:38:10 +0800，已 fetch 确认未前进）
 - 共同祖先：`3b7f18c98`（2026-12-19 08:58:24 +0800）
-- 提交关系：`HEAD` 领先 upstream 102 个提交，落后 6 个提交；`HEAD` 与 `origin/feat/pipeline-stages` 同步
+- 提交关系：`HEAD` 领先 upstream 111 个提交，落后 6 个提交；`HEAD` 与 `origin/feat/pipeline-stages` 同步（同为 `2c1123120`）
 - 计划性质：只读预检已完成；实际合并、构建、部署需按本文执行并逐步确认
+- 最后复核时间：2026-12-22 21:0x（数字以本节为准；若上游继续前进，先重跑第 0 节预检）
 
 ## 0. 预检结论（事实）
 
-1. **文件级无重叠**：自 merge-base 以来，fork 改了 99 个文件，upstream 改了 26 个文件，**交集为 0**。因此 `git merge upstream/main` 预计不会产生文本冲突。
-2. **upstream 只改 25 个文件 + 新增 1 个测试文件**，没有删除文件。
-3. **迁移不冲突**：`000146/000147` 已在 fork 的 base 中；fork 额外有 `000148/000149`；upstream 这 6 个提交没有新增迁移。
+1. **文件级无重叠**：自 merge-base 以来，fork 改了 105 个文件，upstream 改了 26 个文件，**交集为 0**。因此 `git merge upstream/main` 预计不会产生文本冲突（2026-12-22 复核仍为 0）。
+2. **upstream 只改 26 个文件（含 1 个新增测试文件）**，没有删除文件。
+3. **迁移不冲突**：`000146/000147` 已在 fork 的 base 中；fork 额外有 `000148/000149`，222 当前已应用到 `schema_migrations.version=149`、`dirty=false`；upstream 这 6 个提交没有新增迁移。
 4. **docker-compose.yml / .env.example 自 merge-base 以来 upstream 未改动**，不会引入新的 compose 冲突。
 5. upstream 这 6 个提交的主题：
-   - MCP 动态 headers 编辑（前后端）
+   - MCP 动态 headers 编辑（前后端 + 多语言）
    - DuckDuckGo 空结果处理
    - E2B v2 模板回退与沙箱错误暴露
    - tenant sandbox 配置相关调整
    - Swagger 文档同步
-6. fork 侧 102 个提交的主题（来自前次分析）：Wiki 阶段检查点/阶段交接、模型池、图抽取限流、EPUB/MinerU、本地部署文档等。
-7. 当前工作区干净；此前的 Wiki stage handoff WIP 已提交为 `4b4bb4b86`、`267085968` 并推送到 `origin/feat/pipeline-stages`。`.opencode/` 未跟踪且已 ignore，不会参与 merge。
+6. fork 侧 111 个提交的主题：Wiki 阶段检查点/阶段交接/taxonomy 冻结树与并行、模型池、图抽取限流、EPUB/MinerU、本地部署与 upstream 分析文档等。
+7. 当前工作区干净；此前的 Wiki stage handoff 与 taxonomy 并行 WIP 已提交（`4b4bb4b86`、`267085968`、`f50bb36bd`、`3bac26fac`、`5887e7148`、`681fa704a`、`68c4b9f0a`）并推送；`docs/analysis/*` 文档提交为 `2c1123120`。`.opencode/` 未跟踪且已 ignore，不会参与 merge。
 
 ## 1. 目标与成功标准
 
 ### 目标
 
 - 把 `upstream/main` 的 6 个提交合入 `feat/pipeline-stages`
-- 保持 fork 的 102 个提交和本地部署约定不变
+- 保持 fork 的 111 个提交和本地部署约定不变
 - 合并后在 222 上可构建、可启动、核心链路可验证
 
 ### 成功标准
@@ -36,10 +37,10 @@
 - [ ] 合并提交存在，`git log` 可见 upstream 的 6 个提交
 - [ ] 无未解决冲突
 - [ ] `go build ./...` 或 `make build-prod` 通过（222）
-- [ ] 关键测试通过（至少 `internal/...` 相关包）
-- [ ] 前端构建通过（如本次变更涉及前端）
+- [ ] 关键测试通过；`internal/application/service` **无新增失败**（基线 11 项预存失败见 8.4）
+- [ ] 前端构建通过并部署（本次涉及 MCP UI 与 i18n，必需）
 - [ ] 222 上 `weknora-app` 启动成功、`/health` 返回 ok
-- [ ] 迁移版本符合预期，无重复/跳号
+- [ ] 迁移版本符合预期（当前 149、dirty=false），无重复/跳号
 - [ ] `docker-compose.yml` 未被本地修改；override 仍可正常合并
 - [ ] 合并提交已推送到 `origin/feat/pipeline-stages`
 
@@ -58,7 +59,7 @@ git log -1 --oneline
 
 - 分支为 `feat/pipeline-stages`
 - 工作区干净（允许 `.opencode/` 等已 ignore 文件）
-- HEAD 为 `267085968`
+- HEAD 为 `2c1123120`
 
 ### 2.2 备份当前分支
 
@@ -81,7 +82,7 @@ git rev-list --left-right --count HEAD...upstream/main
 期望：
 
 - `upstream/main` 为 `291ca9f57`
-- 计数为 `102 6`
+- 计数为 `111 6`
 
 如果上游已继续前进，先记录新的 upstream SHA，再按本文重新做一次“文件交集”预检。
 
@@ -90,7 +91,7 @@ git rev-list --left-right --count HEAD...upstream/main
 | 方案 | 适用性 | 结论 |
 |---|---|---|
 | `git merge upstream/main` | 分支已推送、多人/多机使用、保留历史 | **推荐** |
-| `git rebase upstream/main` | 个人未推送分支、追求线性历史 | 不推荐：会重写 102 个提交的 SHA，已推送分支风险高 |
+| `git rebase upstream/main` | 个人未推送分支、追求线性历史 | 不推荐：会重写 111 个提交的 SHA，已推送分支风险高 |
 | `git cherry-pick` 6 个提交 | 只想挑部分修复 | 备选：本次 6 个提交关联度高，整体 merge 更简单 |
 | 手动 diff/patch | 冲突极多时 | 不必要：本次文件交集为 0 |
 
@@ -141,9 +142,9 @@ git status --short
 
 确认：
 
-- merge commit 的两个父提交分别是 `267085968` 和 `291ca9f57`
+- merge commit 的两个父提交分别是 `2c1123120` 和 `291ca9f57`
 - 变更文件集中在 upstream 的 26 个文件
-- fork 的 102 个提交仍在历史中
+- fork 的 111 个提交仍在历史中
 
 ## 6. 冲突处理预案（本次预计不触发）
 
@@ -205,9 +206,14 @@ git log -1 --oneline
 
 按 222 当前实际分支选择：
 
-- 如果 222 使用 `feat/pipeline-stages`：`git fetch origin && git pull --ff-only origin feat/pipeline-stages`
-- 如果 222 使用其他部署分支：先确认部署流程，不要直接切换分支覆盖本地未跟踪文件
-- 不要执行 `git clean -fdx`
+- 222 当前就在 `feat/pipeline-stages`（最近一次部署 HEAD 为 `68c4b9f0a`），工作区只有未跟踪的运行时文件（`docker-compose.override.yml`、`app.env`、`config/builtin_models.yaml`、token 脚本等）。按 README-FORK 的标准流程同步，而不是 `git pull`：
+  ```bash
+  git fetch fork feat/pipeline-stages
+  git rev-parse HEAD > /tmp/weknora_before_merge.txt   # 记录回滚点
+  git reset --hard <merge_commit_sha>
+  ```
+- 不要执行 `git clean -fdx`；不要切换分支覆盖本地未跟踪文件。
+- 合并前先确认 222 上 `git status --short` 只有未跟踪文件；若有 tracked 文件被本地修改，先查明原因再 reset。
 
 ### 8.2 记录部署前基线
 
@@ -223,13 +229,15 @@ docker compose --profile docker-app --profile docker-frontend --profile neo4j co
 export PATH=/usr/local/go/bin:$PATH
 go version
 cd /root/WeKnora
+export GOFLAGS=-mod=mod
+export CGO_ENABLED=1
 go build ./...
 ```
 
 如果 `go build ./...` 通过，再执行生产构建：
 
 ```bash
-make build-prod
+CGO_ENABLED=1 make build-prod
 ```
 
 注意：
@@ -240,11 +248,14 @@ make build-prod
 
 ### 8.4 测试
 
-先跑受影响包：
+先跑受影响包（upstream 改的是 MCP / sandbox / web_search / handler / router，以及前端）：
 
 ```bash
 export PATH=/usr/local/go/bin:$PATH
-go test ./internal/application/service/... ./internal/handler/... ./internal/sandbox/... ./internal/router/...
+export GOFLAGS=-mod=mod
+export CGO_ENABLED=1
+go test ./internal/application/service/... ./internal/handler/... ./internal/sandbox/... \
+  ./internal/infrastructure/web_search/... ./internal/router/...
 ```
 
 再按时间预算跑全量：
@@ -253,30 +264,49 @@ go test ./internal/application/service/... ./internal/handler/... ./internal/san
 go test ./internal/...
 ```
 
-前端（如果 222 有 Node 环境）：
+**基线说明（2026-12-22）**：`internal/application/service` 有 11 项与合并前完全一致的预存失败，合并验收以“无新增失败”为准：
+
+- `TestFollowUpRecheckCanRearmItself`
+- `TestKnowledgePostProcessOptionalSummary`
+- `TestPostprocessJSONFallback`
+- `TestProcessWikiIngestProgressRateLimitStopsAfterThreeCalls`
+- `TestSentAttachmentRemainsReadableAfterExpiryAndFork`
+- `TestUserMachineReclaimCommitsWithRealManagerAndRepository`
+- `TestWikiIngestCostBounds`
+- `TestWikiIngestTimeoutAndClaimRecovery`
+- `TestWikiMapDeadlineIsolatesSiblingsAndResumesSegments`
+- `TestWikiMissingModelCanBeRecovered`
+- `TestWikiModelWindowSplitsCitations`
+
+前端**不是可选**：upstream 改了 `frontend/src/views/settings/McpSettings.vue`、`McpServiceDialog.vue`、`api/mcp-service.ts` 和多语言文件；要让 MCP 动态 headers 在 222 生效，必须构建并部署前端产物：
 
 ```bash
-cd frontend
+cd /root/WeKnora/frontend
 npm ci
 npm run build
+# 将产物同步到 nginx 根目录（/var/www/weknora-ui），沿用 README-FORK 的前端部署脚本
 ```
 
 ### 8.5 迁移检查
 
+DB 跑在 Docker 里，用容器内 psql：
+
 ```bash
-psql -h 127.0.0.1 -U postgres -d WeKnora -c "select version, dirty from schema_migrations;"
+docker exec WeKnora-postgres psql -U postgres -d WeKnora \
+  -c "select version, dirty from schema_migrations;"
 ```
 
 期望：
 
-- 迁移版本包含 fork 已有的 `148/149`（如果已应用）
+- 当前版本为 `149`（fork 的 `148/149` 已应用）
 - 本次 upstream merge 不新增迁移，不应出现版本跳变
 - `dirty=false`
 
-部署前建议备份数据库：
+部署前建议备份数据库（容器内 pg_dump，写到宿主目录）：
 
 ```bash
-pg_dump -h 127.0.0.1 -U postgres -d WeKnora > /root/WeKnora/backup_before_merge_20261222.sql
+docker exec WeKnora-postgres pg_dump -U postgres -d WeKnora \
+  > /root/WeKnora/backup_before_merge_20261222.sql
 ```
 
 ### 8.6 compose 自检
@@ -303,7 +333,7 @@ curl -s http://127.0.0.1:8081/health
 - [ ] 知识库列表、文档上传、解析完成
 - [ ] 知识检索 / 聊天 SSE
 - [ ] Wiki 页面读取（fork 的 stage checkpoint 不回归）
-- [ ] MCP 设置页：动态 headers 编辑、保存、回显
+- [ ] MCP 设置页：动态 headers 编辑、保存、回显（需 8.4 的前端构建产物已部署）
 - [ ] Sandbox 配置页：E2B / Docker 配置读取
 - [ ] 前端构建产物加载正常（nginx `/var/www/weknora-ui`）
 
@@ -376,16 +406,17 @@ git push --force-with-lease origin feat/pipeline-stages
 | MCP 前后端字段不一致 | 低 | 中 | 对比 `mcp-service.ts` 与 handler DTO |
 | Sandbox 配置行为变化 | 低 | 中 | 冒烟 E2B/Docker 配置页 |
 | 222 本地未跟踪文件被误删 | 低 | 高 | 禁止 `git clean -fdx`；先备份 |
-| 迁移版本异常 | 低 | 高 | 部署前 `schema_migrations` 检查 + DB 备份 |
+| 迁移版本异常 | 低 | 高 | 部署前 `schema_migrations` 检查（docker exec）+ DB 备份 |
+| 前端未构建/未部署，MCP 动态 headers 在 UI 不可见 | 中 | 中 | 8.4 强制构建前端并部署到 `/var/www/weknora-ui` |
 | 前端构建失败 | 低 | 中 | 222 上 `npm ci && npm run build` |
 | 推送冲突 | 低 | 低 | `--force-with-lease` 前先 fetch；优先 revert |
 
 ## 13. 待确认项（执行前）
 
-1. 222 的 `/root/WeKnora` 当前在哪个分支、HEAD 是什么？
-2. 222 是否已有未提交的本地修改（override、builtin_models.yaml 等未跟踪文件不算）？
-3. 222 的 Node 环境是否可用于前端构建？
-4. 本次合并是否允许创建 merge commit（还是要求线性历史）？
+1. ~~222 的 `/root/WeKnora` 当前在哪个分支、HEAD 是什么？~~ 已确认：`feat/pipeline-stages`，最近部署 HEAD `68c4b9f0a`，工作区只有未跟踪运行时文件。
+2. ~~222 是否已有未提交的本地修改？~~ 已确认：无 tracked 修改；override、`app.env`、`builtin_models.yaml`、token 脚本均为未跟踪文件。
+3. 222 的 Node 环境是否可用于前端构建？（本次 MCP UI 必须构建前端；若不可用，需先在别处构建产物再同步）
+4. 本次合并是否允许创建 merge commit（默认按本文使用 `--no-ff`）？
 5. 部署窗口和回滚负责人是谁？
 
 ## 14. 执行清单（Checklist）
@@ -396,13 +427,13 @@ git push --force-with-lease origin feat/pipeline-stages
 - [ ] 临时分支 dry-run merge
 - [ ] 正式 `git merge --no-ff upstream/main`
 - [ ] 静态复核 26 个 upstream 变更文件
-- [ ] 222 同步代码
+- [ ] 222 同步代码（`fetch fork` + `reset --hard`，记录回滚 SHA）
 - [ ] 222 `go build ./...`
-- [ ] 222 受影响包测试
-- [ ] 222 前端构建（如需要）
-- [ ] 222 数据库备份 + 迁移检查
+- [ ] 222 受影响包测试；全量测试无新增失败（对比 8.4 基线）
+- [ ] 222 前端 `npm ci && npm run build` 并部署到 `/var/www/weknora-ui`
+- [ ] 222 数据库备份（docker exec pg_dump）+ 迁移检查（version 149 / dirty=false）
 - [ ] compose config diff 为空
 - [ ] 重启 `weknora-app` + `/health`
-- [ ] 核心链路冒烟
+- [ ] 核心链路冒烟（含 MCP 动态 headers 与 Wiki stage checkpoint）
 - [ ] 推送 `origin/feat/pipeline-stages`
 - [ ] 记录合并 commit、部署 SHA、验证结果
