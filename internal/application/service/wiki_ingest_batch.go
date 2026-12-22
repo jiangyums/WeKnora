@@ -959,7 +959,19 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
 	// prevent the Map outputs already produced from being committed as pages.
 	skipTaxonomy := progress != nil && !roundRanMap && progress.taxonomyDoneEverywhere(pendingOps)
 	if !skipTaxonomy {
-		taxonomyCtx, stopTaxonomy := wikiPhaseContext(taxonomyCtx, WikiStageTimeout(wikiStageTaxonomyTimeoutEnv), 1)
+		var stopTaxonomy context.CancelFunc
+		if wikiStageHandoffEnabled() {
+			// A handoff delivery owns its stage: give Taxonomy its own budget so
+			// the planner cannot eat the delivery Reduce later needs (Reduce runs
+			// in its own delivery).
+			taxonomyCtx, stopTaxonomy = wikiPhaseContext(taxonomyCtx, WikiStageTimeout(wikiStageTaxonomyTimeoutEnv), 1)
+		} else {
+			taxonomyDivisor := 3
+			if progress != nil && len(pendingOps) > 0 && !roundRanMap {
+				taxonomyDivisor = 1
+			}
+			taxonomyCtx, stopTaxonomy = wikiPhaseContext(taxonomyCtx, wikiTaxonomyPhaseMax, taxonomyDivisor)
+		}
 		var taxonomyCp *wikiStageCheckpoint
 		if progress != nil {
 			taxonomyCp = progress.taxonomyCheckpoint(batchCtx, payload.KnowledgeID)
