@@ -29,8 +29,9 @@ func (r *taskPendingOpsRepository) LoadWikiStageCheckpoints(
 	return rows, nil
 }
 
-// SaveWikiStageCheckpoints 在确认领取仍有效后幂等写入缓存行。同键已存在则不覆盖：
-// 同一输入哈希必然对应同一原始输出，重复写没有意义且会放大写。失主返回
+// SaveWikiStageCheckpoints 在确认领取仍有效后幂等写入缓存行。同键重复写入时用新
+// 载荷覆盖旧行：内容寻址意味着同一输入通常得到同一输出，但旧二进制可能缓存了未经
+// 校验的坏载荷（例如不可解析的 taxonomy 规划），覆盖是修复它们的唯一途径。失主返回
 // ErrWikiProgressClaimLost；缓存写入失败不影响 ingest 正确性，调用方应忽略。
 func (r *taskPendingOpsRepository) SaveWikiStageCheckpoints(
 	ctx context.Context,
@@ -56,7 +57,7 @@ func (r *taskPendingOpsRepository) SaveWikiStageCheckpoints(
 					{Name: "tenant_id"}, {Name: "knowledge_base_id"}, {Name: "knowledge_id"},
 					{Name: "stage"}, {Name: "input_hash"},
 				},
-				DoNothing: true,
+				DoUpdates: clause.AssignmentColumns([]string{"payload", "updated_at"}),
 			}).Create(&rows[i]).Error; err != nil {
 				return err
 			}

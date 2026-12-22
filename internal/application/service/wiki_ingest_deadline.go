@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -29,6 +30,7 @@ const (
 	wikiStageTaxonomyTimeoutEnv = "WEKNORA_WIKI_TAXONOMY_TIMEOUT"
 	wikiStageReduceTimeoutEnv   = "WEKNORA_WIKI_REDUCE_TIMEOUT"
 	wikiStageHandoffEnv         = "WEKNORA_WIKI_STAGE_HANDOFF"
+	wikiTaxonomyParallelEnv     = "WEKNORA_WIKI_TAXONOMY_PARALLEL"
 )
 
 // WikiStageTimeout returns the work budget of one wiki stage. Bounding each
@@ -56,6 +58,23 @@ func wikiStageHandoffEnabled() bool {
 	default:
 		return false
 	}
+}
+
+// wikiTaxonomyParallel bounds how many directory-planning chunks one delivery
+// runs at once. Chunks are independent because the planner no longer feeds an
+// earlier chunk's output into a later chunk's prompt, so this trades only model
+// concurrency, not coherence. Kept small by default: the model pool is the
+// shared bottleneck.
+func wikiTaxonomyParallel() int {
+	const fallback = 3
+	n, err := strconv.Atoi(strings.TrimSpace(os.Getenv(wikiTaxonomyParallelEnv)))
+	if err != nil || n < 1 {
+		return fallback
+	}
+	if n > 8 {
+		return 8
+	}
+	return n
 }
 
 // Reserve time inside the actual delivery deadline. A worker may be processing

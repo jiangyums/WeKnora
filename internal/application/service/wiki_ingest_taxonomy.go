@@ -12,6 +12,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/models/chat"
 	"github.com/Tencent/WeKnora/internal/types"
+	"golang.org/x/sync/errgroup"
 )
 
 // wikiTaxonomyItem is one entity/concept page to be filed into the directory.
@@ -30,10 +31,10 @@ type wikiTaxonomyItem struct {
 // keyed by slug; an entry may be an empty slice when the item is unclassifiable.
 // Reduce applies these only to pages that don't already have a category.
 //
-// Each chunk is bounded by its own timeout (not one shared pass deadline) and its
-// raw output is content-addressed in cp, so a batch too large for one delivery
-// accumulates plans across retries instead of rerunning chunks 1..N every time.
-// cp may be nil (Lite/legacy/test paths), which degrades to "no cache".
+// The base tree is frozen before the first chunk, so a chunk's prompt (and its
+// content-addressed key) never depends on a sibling's output. That keeps a
+// chunk reusable when a missing prefix chunk is filled in later, and lets the
+// chunks run in parallel under their own per-chunk timeout.
 //
 // The second return value reports whether EVERY chunk was planned in this pass.
 // Callers use it to decide whether the durable plan may be marked "taxonomy done":
@@ -70,20 +71,22 @@ func (s *wikiIngestService) planBatchTaxonomy(
 	// Preprocess the pool down to the folders relevant to THIS batch, so the
 	// planner reuses established folders without every prompt carrying the whole
 	// directory. Small/healthy taxonomies are fed whole (best recall, no cost).
+	// Frozen here, once: a later chunk must not see a tree a sibling changed.
 	existing := s.selectRelevantFolders(ctx, kb, items, pool)
 
 	chunks := (len(items) + wikiTaxonomyPlanChunkSize - 1) / wikiTaxonomyPlanChunkSize
-	result := make(map[string][]string, len(items))
-	// complete only when every chunk was planned in this pass. A failed chunk or
-	// an expiring phase budget leaves it false, so the caller keeps the plan's
-	// TaxonomyDone marker unset and a later round re-runs the pass (its per-chunk
-	// checkpoints make that a resume, not a re-plan).
-	complete := true
+	type taxChunkPlan struct {
+		assignments map[string][]string
+		planned     bool
+	}
+	plans := make([]taxChunkPlan, chunks)
+
+	eg, ectx := errgroup.WithContext(ctx)
+	eg.SetLimit(wikiTaxonomyParallel())
 	for start, index := 0, 1; start < len(items); start, index = start+wikiTaxonomyPlanChunkSize, index+1 {
-		if err := ctx.Err(); err != nil {
-			logger.Warnf(ctx, "wiki ingest: taxonomy plan stopped after %d/%d chunks: %v",
-				index-1, chunks, err)
-			complete = false
+		if ctx.Err() != nil {
+			// The phase budget is gone; stop starting chunks. The ones that
+			// never ran leave `complete` false below.
 			break
 		}
 		end := start + wikiTaxonomyPlanChunkSize
@@ -91,60 +94,166 @@ func (s *wikiIngestService) planBatchTaxonomy(
 			end = len(items)
 		}
 		chunk := items[start:end]
+		chunkIdx := index
+		slot := index - 1
 
-		tree := formatExistingTaxonomyForPrompt(existing)
-		if strings.TrimSpace(tree) == "" {
-			tree = wikiTaxonomyEmptyTreeHint
-		}
+		eg.Go(func() error {
+			tree := formatExistingTaxonomyForPrompt(existing)
+			if strings.TrimSpace(tree) == "" {
+				tree = wikiTaxonomyEmptyTreeHint
+			}
 
-		var itemsBlock strings.Builder
-		for _, it := range chunk {
-			fmt.Fprintf(&itemsBlock, "- slug: %s | title: %s | type: %s | about: %s\n",
-				it.slug, it.title, it.pageType, previewText(it.about, 120))
-		}
+			var itemsBlock strings.Builder
+			for _, it := range chunk {
+				fmt.Fprintf(&itemsBlock, "- slug: %s | title: %s | type: %s | about: %s\n",
+					it.slug, it.title, it.pageType, previewText(it.about, 120))
+			}
 
-		params := map[string]string{
-			"ExistingTaxonomy": tree,
-			"Items":            itemsBlock.String(),
-			"Language":         lang,
-		}
-		hash := wikiStageInputHash(agent.WikiTaxonomyPlanPrompt, params)
+			params := map[string]string{
+				"ExistingTaxonomy": tree,
+				"Items":            itemsBlock.String(),
+				"Language":         lang,
+			}
+			hash := wikiStageInputHash(agent.WikiTaxonomyPlanPrompt, params)
 
-		var raw string
-		if cached, ok := cp.Get(types.WikiStageTaxonomyPlan, hash); ok {
-			raw = string(cached)
-			logger.Infof(ctx, "wiki ingest: taxonomy plan chunk %d/%d (%d items) reused from checkpoint",
-				index, chunks, len(chunk))
-		} else {
-			chunkCtx, stopChunk := wikiChildContext(ctx, wikiTaxonomyChunkTimeout)
+			if cached, ok := cp.Get(types.WikiStageTaxonomyPlan, hash); ok {
+				if assignments := parseTaxonomyAssignments(string(cached)); assignments != nil {
+					plans[slot] = taxChunkPlan{assignments: assignments, planned: true}
+					logger.Infof(ectx, "wiki ingest: taxonomy plan chunk %d/%d (%d items) reused from checkpoint",
+						chunkIdx, chunks, len(chunk))
+					return nil
+				}
+				// A row cached before the planner validated its output may hold a
+				// malformed reply. Re-plan it; the next parseable Save overwrites
+				// the row instead of freezing the bad one forever.
+				logger.Warnf(ectx, "wiki ingest: taxonomy plan chunk %d/%d checkpoint is not parseable; replanning",
+					chunkIdx, chunks)
+			}
+
+			chunkCtx, stopChunk := wikiChildContext(ectx, wikiTaxonomyChunkTimeout)
 			chunkCtx = withModelPoolAttemptTimeout(chunkCtx, wikiTaxonomySlotAttemptTimeout)
-			var err error
-			raw, err = s.generateWithTemplate(chunkCtx, chatModel, agent.WikiTaxonomyPlanPrompt, params)
+			raw, err := s.generateWithTemplate(chunkCtx, chatModel, agent.WikiTaxonomyPlanPrompt, params)
 			stopChunk()
 			if err != nil {
-				logger.Warnf(ctx, "wiki ingest: taxonomy plan chunk %d/%d (%d items) failed: %v",
-					index, chunks, len(chunk), err)
-				complete = false
-				continue
+				logger.Warnf(ectx, "wiki ingest: taxonomy plan chunk %d/%d (%d items) failed: %v",
+					chunkIdx, chunks, len(chunk), err)
+				return nil
+			}
+			assignments := parseTaxonomyAssignments(raw)
+			if assignments == nil {
+				// Cache only parseable plans: a malformed reply must stay
+				// re-attemptable and must not count as a planned chunk.
+				logger.Warnf(ectx, "wiki ingest: taxonomy plan chunk %d/%d returned unparseable output; not cached",
+					chunkIdx, chunks)
+				return nil
 			}
 			cp.Save(types.WikiStageTaxonomyPlan, hash, []byte(raw))
-			// 落盘放在每个 chunk 之后，而不是整段规划结束之后：一次大规划可以跨很多分钟，
-			// 期间硬中断（重启/OOM/被杀）如果只靠内存缓冲，会把已经规划好的 chunk 全部丢掉，
-			// 下次重投就得从 chunk 1 重算。每 chunk 一次小事务，比重新规划所有 chunk 便宜得多。
+			// 落盘放在每个 chunk 之后：并行规划期间硬中断（重启/OOM/被杀）时，
+			// 已经规划好的 chunk 不该因为还在内存缓冲而全部丢失。
 			cp.Flush()
-			logger.Infof(ctx, "wiki ingest: taxonomy plan chunk %d/%d (%d items) planned",
-				index, chunks, len(chunk))
-		}
+			plans[slot] = taxChunkPlan{assignments: assignments, planned: true}
+			logger.Infof(ectx, "wiki ingest: taxonomy plan chunk %d/%d (%d items) planned",
+				chunkIdx, chunks, len(chunk))
+			return nil
+		})
+	}
+	_ = eg.Wait()
 
-		for slug, path := range parseTaxonomyAssignments(raw) {
-			clean := types.CleanWikiCategoryPath(path)
-			result[slug] = clean
-			if len(clean) > 0 {
-				existing = append(existing, clean) // feed forward so later chunks converge
-			}
+	// complete only when every chunk was planned or reused in this pass. A
+	// failed chunk or an expiring phase budget leaves it false, so the caller
+	// keeps the plan's TaxonomyDone marker unset and a later round re-runs the
+	// pass (its per-chunk checkpoints make that a resume, not a re-plan).
+	planned := 0
+	complete := true
+	result := make(map[string][]string, len(items))
+	for i := range plans {
+		if !plans[i].planned {
+			complete = false
+			continue
+		}
+		planned++
+		for slug, path := range plans[i].assignments {
+			result[slug] = types.CleanWikiCategoryPath(path)
 		}
 	}
+	if planned < chunks {
+		logger.Warnf(ctx, "wiki ingest: taxonomy plan incomplete (%d/%d chunks planned): %v",
+			planned, chunks, ctx.Err())
+	}
+	result = canonicalizeTaxonomyTopLevels(result, existing)
 	return result, complete
+}
+
+// canonicalizeTaxonomyTopLevels rewrites an assignment's first path segment to
+// an already-known spelling when the two differ only by case, so chunks that
+// plan independently against the frozen tree do not create "Person"/"person"
+// siblings. Genuinely new top-level names are left untouched; exact duplicate
+// paths still collapse later in FindOrCreateFolderPath.
+func canonicalizeTaxonomyTopLevels(result map[string][]string, existing [][]string) map[string][]string {
+	if len(result) == 0 {
+		return result
+	}
+	key := func(seg string) string { return strings.ToLower(strings.TrimSpace(seg)) }
+	base := make(map[string]string)
+	for _, path := range existing {
+		if len(path) == 0 {
+			continue
+		}
+		k := key(path[0])
+		if k == "" {
+			continue
+		}
+		if _, ok := base[k]; !ok {
+			base[k] = strings.TrimSpace(path[0])
+		}
+	}
+	// Fresh spellings are collected per key and resolved deterministically: the
+	// frozen base wins over anything planned now, and otherwise the
+	// lexicographically smallest spelling wins so a parallel pass is stable.
+	fresh := make(map[string][]string)
+	for _, path := range result {
+		if len(path) == 0 {
+			continue
+		}
+		k := key(path[0])
+		if k == "" {
+			continue
+		}
+		seg := strings.TrimSpace(path[0])
+		seen := false
+		for _, s := range fresh[k] {
+			if s == seg {
+				seen = true
+				break
+			}
+		}
+		if !seen {
+			fresh[k] = append(fresh[k], seg)
+		}
+	}
+	for k, segs := range fresh {
+		if _, ok := base[k]; ok {
+			continue
+		}
+		min := segs[0]
+		for _, s := range segs[1:] {
+			if s < min {
+				min = s
+			}
+		}
+		base[k] = min
+	}
+	for slug, path := range result {
+		if len(path) == 0 {
+			continue
+		}
+		if c, ok := base[key(path[0])]; ok && c != path[0] {
+			fixed := append([]string(nil), path...)
+			fixed[0] = c
+			result[slug] = fixed
+		}
+	}
+	return result
 }
 
 // resolvePlannedFolders reifies the planner's per-slug paths into real
