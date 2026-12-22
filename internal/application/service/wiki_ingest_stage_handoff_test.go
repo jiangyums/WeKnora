@@ -53,7 +53,9 @@ func TestWikiStageHandoffRunsOneStagePerDelivery(t *testing.T) {
 	// Delivery 1: Map only.
 	require.NoError(t, s.ProcessWikiIngest(ctx, task))
 	require.Zero(t, m.count("wiki_taxonomy_plan"), "Map handoff must not run the planner")
-	require.Zero(t, m.count("wiki_page_modify"), "Map handoff must not run Reduce")
+	var pagesAfterMap int64
+	require.NoError(t, db.Model(&types.WikiPage{}).Count(&pagesAfterMap).Error)
+	require.Zero(t, pagesAfterMap, "Map handoff must not run Reduce")
 
 	var plan types.WikiIngestPlan
 	require.NoError(t, db.First(&plan).Error)
@@ -66,11 +68,15 @@ func TestWikiStageHandoffRunsOneStagePerDelivery(t *testing.T) {
 	require.NoError(t, s.ProcessWikiIngest(ctx, task))
 	require.Equal(t, extractions, m.count("wiki_candidate_slug"), "the next delivery must skip Map")
 	require.Greater(t, m.count("wiki_taxonomy_plan"), 0, "the taxonomy stage must run")
-	require.Zero(t, m.count("wiki_page_modify"), "Taxonomy handoff must not run Reduce")
+	var pagesAfterTaxonomy int64
+	require.NoError(t, db.Model(&types.WikiPage{}).Count(&pagesAfterTaxonomy).Error)
+	require.Zero(t, pagesAfterTaxonomy, "Taxonomy handoff must not run Reduce")
 
 	// Delivery 3: Reduce applies the frozen plan's mapping and completes.
 	require.NoError(t, s.ProcessWikiIngest(ctx, task))
-	require.Greater(t, m.count("wiki_page_modify"), 0, "the Reduce stage must run")
+	var pagesAfterReduce int64
+	require.NoError(t, db.Model(&types.WikiPage{}).Count(&pagesAfterReduce).Error)
+	require.Positive(t, pagesAfterReduce, "the Reduce stage must write pages")
 
 	var result types.WikiIngestResult
 	require.NoError(t, db.First(&result).Error)
