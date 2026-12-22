@@ -83,6 +83,7 @@ func TestWikiTaxonomyParallelFreezesTreeSoSiblingsStayReused(t *testing.T) {
 	m := newWikiPageRetryModel()
 	var mu sync.Mutex
 	var prompts []string
+	failPrefix := true
 	m.respond = func(_ context.Context, purpose, prompt string, _ int) (string, error) {
 		if purpose != "wiki_taxonomy_plan" {
 			return wikiCostFixtureResponse(purpose, 2)
@@ -90,46 +91,34 @@ func TestWikiTaxonomyParallelFreezesTreeSoSiblingsStayReused(t *testing.T) {
 		mu.Lock()
 		prompts = append(prompts, prompt)
 		mu.Unlock()
+		if failPrefix && strings.Contains(prompt, "entity/topic-000") {
+			return "", fmt.Errorf("chunk 1 unavailable")
+		}
 		return taxonomyPlanAssignments(prompt)
 	}
 
+	// Delivery 1: the prefix chunk fails, its siblings plan and cache.
 	first := newWikiStageCheckpoint(ctx, repo, claim)
-	plan, complete := (&wikiIngestService{}).planBatchTaxonomy(ctx, m, kb, updates, "Chinese (Simplified)", first)
-	require.True(t, complete, "all three chunks were planned")
+	_, complete := (&wikiIngestService{}).planBatchTaxonomy(ctx, m, kb, updates, "Chinese (Simplified)", first)
+	require.False(t, complete, "a failed chunk leaves the pass incomplete")
+	require.Equal(t, 2, taxonomyCheckpointRows(repo), "only the planned siblings are cached")
+	mu.Lock()
+	require.Len(t, prompts, 3, "all chunks were attempted in parallel")
+	before := len(prompts)
+	mu.Unlock()
+
+	// Delivery 2: the prefix chunk is filled in. With the tree frozen its
+	// siblings keep the same key and must be served from the checkpoint; only
+	// the prefixed chunk may reach the model.
+	failPrefix = false
+	second := newWikiStageCheckpoint(ctx, repo, claim)
+	plan, complete := (&wikiIngestService{}).planBatchTaxonomy(ctx, m, kb, updates, "Chinese (Simplified)", second)
+	require.True(t, complete, "the filled prefix completes the pass")
 	require.Len(t, plan, 130)
 	mu.Lock()
-	require.Len(t, prompts, 3, "three chunks plan in parallel")
+	require.Equal(t, before+1, len(prompts), "only the missing prefix chunk may reach the model")
 	mu.Unlock()
 	require.Equal(t, 3, taxonomyCheckpointRows(repo))
-
-	// Second delivery: chunk 1 fails. Its siblings must still be cache hits.
-	var early string
-	for _, p := range prompts {
-		if strings.Contains(p, "entity/topic-000") {
-			early = p
-			break
-		}
-	}
-	require.NotEmpty(t, early)
-	before := len(prompts)
-	second := newWikiStageCheckpoint(ctx, repo, claim)
-	m.respond = func(_ context.Context, purpose, prompt string, _ int) (string, error) {
-		if purpose == "wiki_taxonomy_plan" {
-			mu.Lock()
-			prompts = append(prompts, prompt)
-			mu.Unlock()
-			if prompt == early {
-				return "", fmt.Errorf("chunk 1 unavailable")
-			}
-			return "", fmt.Errorf("a sibling chunk was replanned unexpectedly")
-		}
-		return wikiCostFixtureResponse(purpose, 2)
-	}
-	_, complete = (&wikiIngestService{}).planBatchTaxonomy(ctx, m, kb, updates, "Chinese (Simplified)", second)
-	require.False(t, complete, "a failed chunk leaves the pass incomplete")
-	mu.Lock()
-	require.Equal(t, before+1, len(prompts), "only the failed prefix chunk may reach the model")
-	mu.Unlock()
 }
 
 // A malformed taxonomy reply must not be frozen into the checkpoint: the pass
