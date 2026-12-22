@@ -50,12 +50,14 @@ func TestWikiStageHandoffRunsOneStagePerDelivery(t *testing.T) {
 		return wikiCostFixtureResponse(purpose, 2)
 	}
 
-	// Delivery 1: Map only.
+	// Delivery 1: Map only. Pages are only materialized by Reduce, so a zero
+	// page count and no planner call prove the delivery stopped at the Map
+	// boundary.
 	require.NoError(t, s.ProcessWikiIngest(ctx, task))
 	require.Zero(t, m.count("wiki_taxonomy_plan"), "Map handoff must not run the planner")
-	var pagesAfterMap int64
-	require.NoError(t, db.Model(&types.WikiPage{}).Count(&pagesAfterMap).Error)
-	require.Zero(t, pagesAfterMap, "Map handoff must not run Reduce")
+	var resultAfterMap types.WikiIngestResult
+	require.NoError(t, db.First(&resultAfterMap).Error)
+	require.Zero(t, resultAfterMap.PagesDone, "Map handoff must not run Reduce")
 
 	var plan types.WikiIngestPlan
 	require.NoError(t, db.First(&plan).Error)
@@ -68,15 +70,15 @@ func TestWikiStageHandoffRunsOneStagePerDelivery(t *testing.T) {
 	require.NoError(t, s.ProcessWikiIngest(ctx, task))
 	require.Equal(t, extractions, m.count("wiki_candidate_slug"), "the next delivery must skip Map")
 	require.Greater(t, m.count("wiki_taxonomy_plan"), 0, "the taxonomy stage must run")
-	var pagesAfterTaxonomy int64
-	require.NoError(t, db.Model(&types.WikiPage{}).Count(&pagesAfterTaxonomy).Error)
-	require.Zero(t, pagesAfterTaxonomy, "Taxonomy handoff must not run Reduce")
+	var resultAfterTaxonomy types.WikiIngestResult
+	require.NoError(t, db.First(&resultAfterTaxonomy).Error)
+	require.Zero(t, resultAfterTaxonomy.PagesDone, "Taxonomy handoff must not run Reduce")
 
 	// Delivery 3: Reduce applies the frozen plan's mapping and completes.
 	require.NoError(t, s.ProcessWikiIngest(ctx, task))
-	var pagesAfterReduce int64
-	require.NoError(t, db.Model(&types.WikiPage{}).Count(&pagesAfterReduce).Error)
-	require.Positive(t, pagesAfterReduce, "the Reduce stage must write pages")
+	var resultAfterReduce types.WikiIngestResult
+	require.NoError(t, db.First(&resultAfterReduce).Error)
+	require.Positive(t, resultAfterReduce.PagesDone, "the Reduce stage must apply pages")
 
 	var result types.WikiIngestResult
 	require.NoError(t, db.First(&result).Error)
