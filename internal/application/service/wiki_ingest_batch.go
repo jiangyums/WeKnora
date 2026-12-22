@@ -841,11 +841,15 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
 	// to Taxonomy; a round that just mapped keeps the planner's cap small enough
 	// to leave room for the pages it produced.
 	roundRanMap := false
+	var restoredIngestOps []WikiPendingOp
 	if progress != nil {
 		for _, op := range pendingOps {
 			if !progress.restored(op) {
 				roundRanMap = true
-				break
+				continue
+			}
+			if op.Op == WikiOpIngest {
+				restoredIngestOps = append(restoredIngestOps, op)
 			}
 		}
 	}
@@ -892,7 +896,11 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
 		if progress != nil {
 			taxonomyCp = progress.taxonomyCheckpoint(batchCtx, payload.KnowledgeID)
 		}
-		plan, taxonomyComplete := s.planBatchTaxonomy(taxonomyCtx, chatModel, kb, slugUpdates, lang, taxonomyCp)
+		taxonomyUpdates := slugUpdates
+		if progress != nil {
+			taxonomyUpdates = progress.taxonomyUpdates(ctx, restoredIngestOps, slugUpdates)
+		}
+		plan, taxonomyComplete := s.planBatchTaxonomy(taxonomyCtx, chatModel, kb, taxonomyUpdates, lang, taxonomyCp)
 		taxonomyCp.Flush()
 		stopTaxonomy()
 		batchCtx.PlannedFolderID = s.resolvePlannedFolders(ctx, kb, plan)

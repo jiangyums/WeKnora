@@ -547,6 +547,41 @@ func (b *wikiProgressBatch) taxonomyDoneEverywhere(ops []WikiPendingOp) bool {
 	return true
 }
 
+// taxonomyUpdates merges this round's Map outputs with the slug updates frozen
+// in restored plans. A Map-skipped round carries no fresh slugUpdates, so the
+// planner would see an empty item set and report a vacuous complete, stamping
+// TaxonomyDone on a plan whose chunks were never planned. Rebuilding the input
+// from the frozen plan lets a later round resume the remaining chunks instead.
+func (b *wikiProgressBatch) taxonomyUpdates(
+	ctx context.Context, restored []WikiPendingOp, updates map[string][]SlugUpdate,
+) map[string][]SlugUpdate {
+	if b == nil || len(restored) == 0 {
+		return updates
+	}
+	merged := make(map[string][]SlugUpdate, len(updates))
+	for slug, group := range updates {
+		merged[slug] = group
+	}
+	for _, op := range restored {
+		if op.Op != WikiOpIngest {
+			continue
+		}
+		state := b.states[op.dbID]
+		if state == nil || state.Plan == nil {
+			continue
+		}
+		plan, err := decodeWikiDurablePlan(state)
+		if err != nil {
+			logger.Warnf(ctx, "wiki ingest: decode frozen plan for taxonomy %s: %v", op.KnowledgeID, err)
+			continue
+		}
+		for _, u := range plan.Updates {
+			merged[u.Slug] = append(merged[u.Slug], u)
+		}
+	}
+	return merged
+}
+
 // persistPlannedTaxonomy writes the directory planner's slug → folder mapping
 // back into each document's frozen plan, and marks the plan done only when the
 // pass actually planned EVERY chunk. A partial pass (a failed chunk, an expiring
