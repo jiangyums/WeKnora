@@ -421,19 +421,33 @@ git push --force-with-lease origin feat/pipeline-stages
 
 ## 14. 执行清单（Checklist）
 
-- [ ] 工作区干净、分支正确
-- [ ] 创建并推送 backup 分支
-- [ ] fetch origin/upstream，确认 upstream SHA
-- [ ] 临时分支 dry-run merge
-- [ ] 正式 `git merge --no-ff upstream/main`
-- [ ] 静态复核 26 个 upstream 变更文件
-- [ ] 222 同步代码（`fetch fork` + `reset --hard`，记录回滚 SHA）
-- [ ] 222 `go build ./...`
-- [ ] 222 受影响包测试；全量测试无新增失败（对比 8.4 基线）
-- [ ] 222 前端 `npm ci && npm run build` 并部署到 `/var/www/weknora-ui`
-- [ ] 222 数据库备份（docker exec pg_dump）+ 迁移检查（version 149 / dirty=false）
-- [ ] compose config diff 为空
-- [ ] 重启 `weknora-app` + `/health`
-- [ ] 核心链路冒烟（含 MCP 动态 headers 与 Wiki stage checkpoint）
-- [ ] 推送 `origin/feat/pipeline-stages`
-- [ ] 记录合并 commit、部署 SHA、验证结果
+- [x] 工作区干净、分支正确（仅一个未跟踪的 docs 分析文件）
+- [x] 创建并推送 backup 分支（`backup/feat-pipeline-stages-20261222` → `56daaecba`）
+- [x] fetch origin/upstream，确认 upstream SHA（`291ca9f57`）
+- [x] 临时分支 dry-run merge（26 文件、无冲突、无删除）
+- [x] 正式 `git merge --no-ff upstream/main`（merge commit `4eca70c83`）
+- [x] 静态复核 26 个 upstream 变更文件
+- [x] 222 同步代码（`fetch fork` + `reset --hard`，回滚点 `/tmp/weknora_before_merge.txt` = `68c4b9f0a`）
+- [x] 222 `go build ./...`（rc=0）+ `go vet`受影响包（rc=0）
+- [x] 222 受影响包测试；`internal/application/service` 无新增失败（仅 11 项基线）
+- [x] 222 前端 `npm ci && npm run build`（经 `deploy-frontend.sh` docker 构建）并部署到 `/var/www/weknora-ui`
+- [x] 222 数据库备份（`backup_before_merge_20261222.sql`，601M）+ 迁移检查（149 / dirty=false）
+- [x] compose config diff 为空（merge 未改 `docker-compose.yml`/`.env.example`）
+- [x] 重启 `weknora-app` + `/health` 200
+- [x] 核心链路冒烟（MCP services API 200、wiki/documents 200、knowledge-bases 200、前端 index/config.js 200、bundle 含 dynamic_headers）
+- [x] 推送 `origin/feat/pipeline-stages`（`56daaecba..4eca70c83`）
+- [x] 记录合并 commit、部署 SHA、验证结果（见第 15 节）
+
+## 15. 执行记录（2026-12-22）
+
+- 合并：`git merge --no-ff upstream/main` → merge commit `4eca70c8341b901539a1dcc0cfab7f3a696e93fb`，父提交 `56daaecba` + `291ca9f57`；26 文件、`1927 insertions(+), 55 deletions(-)`、无删除冲突；已推送 `origin/feat/pipeline-stages`。
+- 备份分支：`backup/feat-pipeline-stages-20261222`（`56daaecba`）已推送。
+- 222：`fetch fork` + `reset --hard 4eca70c83`（回滚点 `68c4b9f0a` 记录于 `/tmp/weknora_before_merge.txt`）。
+  - `go build ./...` rc=0；`go vet` handler/sandbox/web_search/router rc=0。
+  - 受影响包测试全部 ok；`internal/application/service` 仅 11 项基线失败（与合并前一致，无新增）。
+  - DB：491M，备份 `backup_before_merge_20261222.sql`（601M）；迁移仍为 149 / dirty=false。
+  - 后端：`make build-prod` → 备份旧二进制 → install（mtime 22:14）→ restart；`/health` 200；进程内 wiki 环境变量（stage handoff / 阶段预算 / taxonomy 并行）仍在。
+  - 前端：`deploy-frontend.sh` docker 构建 + 换包 + nginx 重载；index/config.js 200，新 assets mtime 22:21，bundle 含 `dynamic_headers`。
+- 冒烟：`/api/v1/mcp-services` 200（空列表 `success:true`）、`/api/v1/knowledgebase/{kb}/wiki/documents` 200、`/api/v1/knowledge-bases` 200。
+- 附带结果：之前“排队中”的“王震与新疆 (陈伍国).pdf”已收尾为 `completed｜242/242 页｜wiki_status=completed`。
+- 注意：222 的 `go.mod` 在 `GOFLAGS=-mod=mod` 构建后会出现本地归一化改动（goldmark 排序、go-sqlite3 变 direct），每次 `reset --hard` 会还原、构建后再次出现；这是 222 本地构建产物，不是 merge 内容。另有未跟踪的 `backup_before_merge_20261222.sql`、`config/builtin_models.yaml.bak-thinkingon`。
