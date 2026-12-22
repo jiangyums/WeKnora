@@ -650,7 +650,43 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
 	// execution �?here Map �?gets the rest of the delivery, so a large document
 	// can finish extraction in one round instead of being cut off mid-pass and
 	// re-run next round.
-	mapWork, finishMap := wikiWorkContext(ctx, wikiStageTailReserve, 20)
+	// Ending a delivery at a stage boundary hands the claim back and lets the
+	// next delivery resume the next stage from its durable checkpoints. Only
+	// used when WEKNORA_WIKI_STAGE_HANDOFF is on; the default shares one
+	// delivery across stages exactly as before.
+	handoffStage := func(stage string) error {
+		releaseCtx, cancelRelease := wikiIngestCleanupContext(ctx)
+		defer cancelRelease()
+		if progress != nil {
+			if err := progress.retry(releaseCtx, pendingOps); err != nil {
+				exitStatus = "stage_handoff_failed"
+				return fmt.Errorf("wiki ingest: %s stage handoff: %w", stage, err)
+			}
+		} else if err := s.pendingRepo.ReleaseByIDs(releaseCtx, peekedIDs); err != nil {
+			exitStatus = "stage_handoff_failed"
+			return fmt.Errorf("wiki ingest: %s stage handoff release: %w", stage, err)
+		}
+		claimsSettled = true
+		followUpDelay := wikiFollowUpDelay
+		if progress != nil && progress.lockDeferred {
+			followUpDelay = 30 * time.Second
+		}
+		if rateLimited {
+			followUpDelay = wikiRateLimitBackoff
+		}
+		followCtx, cancelFollow := wikiIngestCleanupContext(ctx)
+		payload.KnowledgeID = ""
+		followUpScheduled = s.scheduleFollowUp(followCtx, payload, followUpDelay, batchSize, maxInflight, rateLimited)
+		cancelFollow()
+		exitStatus = "stage_" + stage + "_handoff"
+		logger.Infof(ctx, "wiki ingest: finished %s stage for KB %s (rows=%d); handing off to the next delivery",
+			stage, payload.KnowledgeBaseID, len(pendingOps))
+		return nil
+	}
+
+	mapBase, stopMapStage := wikiPhaseContext(ctx, WikiStageTimeout(wikiStageMapTimeoutEnv), 1)
+	defer stopMapStage()
+	mapWork, finishMap := wikiWorkContext(mapBase, wikiStageTailReserve, 20)
 	defer finishMap()
 	eg, mapCtx := errgroup.WithContext(mapWork)
 	eg.SetLimit(mapParallel) // Map phase limit (configurable via WikiConfig)
@@ -854,6 +890,34 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
 		}
 	}
 
+	// A retract op never gets a frozen Map plan, so restored() is false for it
+	// on every delivery. Only an ingest document that actually mapped counts as
+	// "this delivery ran Map" for the stage boundary, otherwise a batch whose
+	// remaining work is a retract would hand off after Map forever and never
+	// reach Taxonomy or Reduce.
+	roundRanIngestMap := false
+	needsTaxonomy := false
+	if progress != nil {
+		for _, op := range pendingOps {
+			if op.Op != WikiOpIngest {
+				continue
+			}
+			if !progress.restored(op) {
+				roundRanIngestMap = true
+				needsTaxonomy = true
+				continue
+			}
+			state := progress.states[op.dbID]
+			if state == nil || state.Plan == nil {
+				needsTaxonomy = true
+				continue
+			}
+			if plan, err := decodeWikiDurablePlan(state); err != nil || !plan.TaxonomyDone {
+				needsTaxonomy = true
+			}
+		}
+	}
+
 	// Freeze each document's Map artifact now, before Taxonomy and Reduce. The
 	// durable plan is what lets a later delivery skip Map entirely: a round that
 	// dies in Taxonomy or Reduce then resumes from the plan instead of walking
@@ -861,6 +925,14 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
 	// calls per retry on a large document).
 	if progress != nil {
 		progress.persistMapStates(ctx, pendingOps, failedOps, docResults, slugUpdates, retractFoldersByKID)
+	}
+
+	// Stage boundary: a delivery that actually ran Map hands the claim back so
+	// Taxonomy and Reduce run in their own deliveries with their own budgets.
+	// The frozen Map plan (just persisted above) makes the next delivery skip
+	// Map entirely.
+	if wikiStageHandoffEnabled() && roundRanIngestMap {
+		return handoffStage("map")
 	}
 
 	// Plan the directory once for the whole batch BEFORE reduce. Reduce writes
@@ -887,11 +959,7 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
 	// prevent the Map outputs already produced from being committed as pages.
 	skipTaxonomy := progress != nil && !roundRanMap && progress.taxonomyDoneEverywhere(pendingOps)
 	if !skipTaxonomy {
-		taxonomyDivisor := 3
-		if progress != nil && len(pendingOps) > 0 && !roundRanMap {
-			taxonomyDivisor = 1
-		}
-		taxonomyCtx, stopTaxonomy := wikiPhaseContext(taxonomyCtx, wikiTaxonomyPhaseMax, taxonomyDivisor)
+		taxonomyCtx, stopTaxonomy := wikiPhaseContext(taxonomyCtx, WikiStageTimeout(wikiStageTaxonomyTimeoutEnv), 1)
 		var taxonomyCp *wikiStageCheckpoint
 		if progress != nil {
 			taxonomyCp = progress.taxonomyCheckpoint(batchCtx, payload.KnowledgeID)
@@ -909,6 +977,14 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
 		}
 	} else {
 		logger.Infof(ctx, "wiki ingest: directory plan already complete for KB %s; skipping taxonomy", payload.KnowledgeBaseID)
+	}
+
+	// Stage boundary: a delivery that still had pending ingest taxonomy work
+	// hands the claim back. An incomplete pass resumes the remaining chunks next
+	// time; a complete pass lets the next delivery go straight to Reduce. A
+	// retract-only batch carries no taxonomy work and falls through.
+	if wikiStageHandoffEnabled() && needsTaxonomy {
+		return handoffStage("taxonomy")
 	}
 
 	// 冻结新计划后合并恢复记录；已保存的成功页只补收尾，不再参与 Reduce。
@@ -950,7 +1026,9 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
 	}
 
 	// 2. REDUCE PHASE (Parallel upserting grouped by Slug)
-	egReduce, reduceCtx := errgroup.WithContext(ctx)
+	reduceBase, stopReduceStage := wikiPhaseContext(ctx, WikiStageTimeout(wikiStageReduceTimeoutEnv), 1)
+	defer stopReduceStage()
+	egReduce, reduceCtx := errgroup.WithContext(reduceBase)
 	egReduce.SetLimit(reduceParallel) // Reduce phase limit (LLM + DB concurrent connections, configurable)
 
 	var reduceMu sync.Mutex

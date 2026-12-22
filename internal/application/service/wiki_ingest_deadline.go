@@ -22,6 +22,42 @@ func wikiClaimLifetime() time.Duration {
 	return max(wikiClaimStaleAfter, WikiIngestTimeout()+30*time.Minute)
 }
 
+// Per-stage budget env names. Empty or invalid values fall back to
+// WikiIngestTimeout, so an unconfigured deployment behaves exactly as before.
+const (
+	wikiStageMapTimeoutEnv      = "WEKNORA_WIKI_MAP_TIMEOUT"
+	wikiStageTaxonomyTimeoutEnv = "WEKNORA_WIKI_TAXONOMY_TIMEOUT"
+	wikiStageReduceTimeoutEnv   = "WEKNORA_WIKI_REDUCE_TIMEOUT"
+	wikiStageHandoffEnv         = "WEKNORA_WIKI_STAGE_HANDOFF"
+)
+
+// WikiStageTimeout returns the work budget of one wiki stage. Bounding each
+// stage separately lets a slow Map stop without eating the time a later stage
+// needs; the outer delivery deadline still caps the whole attempt, so the
+// claim lease continues to cover it.
+func WikiStageTimeout(envName string) time.Duration {
+	d, err := time.ParseDuration(strings.TrimSpace(os.Getenv(envName)))
+	if err != nil || d < time.Second || d > 24*time.Hour {
+		return WikiIngestTimeout()
+	}
+	return d.Truncate(time.Second)
+}
+
+// wikiStageHandoffEnabled reports whether a delivery must stop at a stage
+// boundary. Off by default: the stages then share one delivery exactly as
+// before. When on, a delivery that actually ran a stage releases its claim and
+// schedules a follow-up so the next delivery resumes the next stage from the
+// durable checkpoints (frozen Map plan / TaxonomyDone / page receipts). Both
+// modes keep every attempt inside wikiClaimLifetime.
+func wikiStageHandoffEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(wikiStageHandoffEnv))) {
+	case "1", "true", "yes", "on", "strict":
+		return true
+	default:
+		return false
+	}
+}
+
 // Reserve time inside the actual delivery deadline. A worker may be processing
 // an old trigger with a different timeout. A shorter child deadline must never
 // cancel its parent or be used for the durable handoff.
