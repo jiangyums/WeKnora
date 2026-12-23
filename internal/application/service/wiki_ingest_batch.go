@@ -684,7 +684,7 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
 		return nil
 	}
 
-	mapBase, stopMapStage := wikiPhaseContext(ctx, WikiStageTimeout(wikiStageMapTimeoutEnv), 1)
+	mapBase, stopMapStage := wikiPhaseContext(ctx, s.stageMapTimeout(), 1)
 	defer stopMapStage()
 	mapWork, finishMap := wikiWorkContext(mapBase, wikiStageTailReserve, 20)
 	defer finishMap()
@@ -931,7 +931,7 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
 	// Taxonomy and Reduce run in their own deliveries with their own budgets.
 	// The frozen Map plan (just persisted above) makes the next delivery skip
 	// Map entirely.
-	if wikiStageHandoffEnabled() && roundRanIngestMap {
+	if s.stageHandoffEnabled() && roundRanIngestMap {
 		return handoffStage("map")
 	}
 
@@ -960,11 +960,11 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
 	skipTaxonomy := progress != nil && !roundRanMap && progress.taxonomyDoneEverywhere(pendingOps)
 	if !skipTaxonomy {
 		var stopTaxonomy context.CancelFunc
-		if wikiStageHandoffEnabled() {
+		if s.stageHandoffEnabled() {
 			// A handoff delivery owns its stage: give Taxonomy its own budget so
 			// the planner cannot eat the delivery Reduce later needs (Reduce runs
 			// in its own delivery).
-			taxonomyCtx, stopTaxonomy = wikiPhaseContext(taxonomyCtx, WikiStageTimeout(wikiStageTaxonomyTimeoutEnv), 1)
+			taxonomyCtx, stopTaxonomy = wikiPhaseContext(taxonomyCtx, s.stageTaxonomyTimeout(), 1)
 		} else {
 			taxonomyDivisor := 3
 			if progress != nil && len(pendingOps) > 0 && !roundRanMap {
@@ -995,7 +995,7 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
 	// hands the claim back. An incomplete pass resumes the remaining chunks next
 	// time; a complete pass lets the next delivery go straight to Reduce. A
 	// retract-only batch carries no taxonomy work and falls through.
-	if wikiStageHandoffEnabled() && needsTaxonomy {
+	if s.stageHandoffEnabled() && needsTaxonomy {
 		return handoffStage("taxonomy")
 	}
 
@@ -1038,7 +1038,7 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
 	}
 
 	// 2. REDUCE PHASE (Parallel upserting grouped by Slug)
-	reduceBase, stopReduceStage := wikiPhaseContext(ctx, WikiStageTimeout(wikiStageReduceTimeoutEnv), 1)
+	reduceBase, stopReduceStage := wikiPhaseContext(ctx, s.stageReduceTimeout(), 1)
 	defer stopReduceStage()
 	egReduce, reduceCtx := errgroup.WithContext(reduceBase)
 	egReduce.SetLimit(reduceParallel) // Reduce phase limit (LLM + DB concurrent connections, configurable)
@@ -1977,7 +1977,7 @@ func (s *wikiIngestService) mapOneDocument(
 	// Degradation threshold: a share of segments whose content never made it
 	// in is reported as a Map failure (the op re-queues or archives) instead
 	// of a silently completed build. Unset/0 means record-only.
-	if failRatio := wikiMapDegradeFailRatio(); failRatio > 0 && pass0TotalSegs > 0 &&
+	if failRatio := s.mapDegradeFailRatio(); failRatio > 0 && pass0TotalSegs > 0 &&
 		float64(pass0FailedSegs)/float64(pass0TotalSegs)*100 >= failRatio {
 		err := fmt.Errorf("pass 0 degraded: %d/%d segments failed (%.0f%% >= %.0f%% threshold)",
 			pass0FailedSegs, pass0TotalSegs,
@@ -2333,25 +2333,25 @@ func (s *wikiIngestService) mapOneDocument(
 	// "wiki processing for this knowledge" time the user sees in the
 	// trace viewer, not just the LLM extraction slice.
 	mapStats := types.JSONMap{
-		"doc_title":            previewText(docTitle, 120),
-		"chunks":               len(chunks),
-		"content_raw_chars":    rawRuneCount,
-		"content_segments":     len(segments),
-		"summary_merge_rounds": summaryMergeRounds,
-		"candidate_slugs":      len(slugItems),
-		"cited_chunks":         len(citedChunkSet),
-		"uncited_slugs":        uncited,
-		"new_slugs":            len(newSlugs),
-		"updates":              len(updates),
-		"reparse_slugs":        reparseOverlap,
-		"preserved_slugs":      preservedCount,
-		"extracted_pages":      len(extractedPages),
-		"summary_chars":        utf8.RuneCountInString(docSummary),
-		"pass0_fallback":       pass0Failed,
+		"doc_title":             previewText(docTitle, 120),
+		"chunks":                len(chunks),
+		"content_raw_chars":     rawRuneCount,
+		"content_segments":      len(segments),
+		"summary_merge_rounds":  summaryMergeRounds,
+		"candidate_slugs":       len(slugItems),
+		"cited_chunks":          len(citedChunkSet),
+		"uncited_slugs":         uncited,
+		"new_slugs":             len(newSlugs),
+		"updates":               len(updates),
+		"reparse_slugs":         reparseOverlap,
+		"preserved_slugs":       preservedCount,
+		"extracted_pages":       len(extractedPages),
+		"summary_chars":         utf8.RuneCountInString(docSummary),
+		"pass0_fallback":        pass0Failed,
 		"pass0_failed_segments": pass0FailedSegs,
-		"pass0_total_segments": pass0TotalSegs,
-		"classify_batches":     batchCount,
-		"summary_preview":      previewText(docSummaryLine, 160),
+		"pass0_total_segments":  pass0TotalSegs,
+		"classify_batches":      batchCount,
+		"summary_preview":       previewText(docSummaryLine, 160),
 	}
 
 	return &docIngestResult{

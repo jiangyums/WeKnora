@@ -490,6 +490,10 @@ type wikiIngestService struct {
 	// promptWarmups serializes only the first request for a reusable Wiki page
 	// prefix. Other prefixes and already-warmed cohorts stay parallel.
 	promptWarmups sync.Map
+	// stagePolicy snapshots the stage budgets and switches from the
+	// environment at construction. Nil on struct-literal services (tests),
+	// which then read the environment per call.
+	stagePolicy *WikiStagePolicy
 }
 
 type wikiPromptWarmup struct {
@@ -525,6 +529,7 @@ func NewWikiIngestService(
 		deadLetterRepo: deadLetterRepo,
 		redisClient:    redisClient,
 		spanTracker:    spanTracker,
+		stagePolicy:    NewWikiStagePolicyFromEnv(),
 	}
 	svc.progressRepo, _ = pendingRepo.(interfaces.WikiIngestProgressRepository)
 	return svc

@@ -82,7 +82,7 @@ func (s *wikiIngestService) planBatchTaxonomy(
 	plans := make([]taxChunkPlan, chunks)
 
 	eg, ectx := errgroup.WithContext(ctx)
-	eg.SetLimit(wikiTaxonomyParallel())
+	eg.SetLimit(s.taxonomyParallelLimit())
 	for start, index := 0, 1; start < len(items); start, index = start+wikiTaxonomyPlanChunkSize, index+1 {
 		if ctx.Err() != nil {
 			// The phase budget is gone; stop starting chunks. The ones that
