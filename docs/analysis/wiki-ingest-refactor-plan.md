@@ -282,3 +282,67 @@
 2. 是否接受阶段 4 让已有 taxonomy 检查点一次性失效？
 3. 阶段 5 是否等上游进入低改动窗口再做？
 4. 重构分支命名与提交粒度是否有团队约定？
+
+---
+
+## 9. 实施记录（2026-12-23）
+
+### 9.1 分支与提交
+
+分支 `refactor/wiki-reliability`，基于 `40bb1463d`，已推送 `origin`（fork）供 222 验证。
+每阶段一个 commit：
+
+| # | commit | 内容 |
+|---|---|---|
+| 1 | `2f949ee76` | 阶段 1：`WikiStagePolicy` 环境快照 |
+| 3a | `b4cf34d2e` | 阶段 3a：fork 双轨收敛为 nil 安全 helper |
+| 2 | `d95ac0331` | 阶段 2：冲突面收敛 |
+| 4 | `02c6a464d` | 阶段 4：taxonomy 锚点稳定化 |
+| 5 | `40a2eea7a` | 阶段 5.1/5.2：抽出 handoff 与 taxonomy 阶段 |
+| 6 | `8d02abd06` | 阶段 6：taxonomy 超时常量迁移 |
+| 7 | `77f412047` | 阶段 7：follow-up 节奏复用 + `.env.example` |
+
+### 9.2 各阶段结果
+
+- **阶段 1**：新增 `wiki_stage_policy.go`。`NewWikiIngestService` 构造时 `NewWikiStagePolicyFromEnv()` 读一次 env；`nil` 策略（结构体字面量测试）逐次读 env，保持旧行为。替换 batch.go 的 5 处阶段超时/handoff、degrade 比例与 taxonomy 并行度。上游 `WikiIngestTimeout()` 未动。新增 `wiki_stage_policy_test.go`（快照 + nil 回退）。
+- **阶段 3a**：新增 `wiki_progress_driver.go`，把 8 个常开分支收进 `mapRoundStatus` / `taxonomyWork` / `taxonomyDivisor` / `deferredLock` / `restored` / `releaseForHandoff` / `persistMapStates` 等 nil 安全 helper；`wiki_ingest_batch.go` 的 `progress != nil` 39→27（服务内 39→37）。新增 nil 语义测试。
+- **阶段 2**：`recoverPendingWikiTasks` 的 12 行检查点清理下沉为 `container/wiki_stage_checkpoint_prune.go` 的一行调用；硬编码 `4 * time.Hour` 改为 `service.WikiIngestTaskTimeout`；`generateWithTemplateResult` 的 3 行调用超时包装下沉为 `wiki_ingest_call.go` 的 `wikiChatAttempt`。
+  - `wiki_ingest_cite.go` / `wiki_ingest_longdoc.go` 的 fork 改动是**整函数重写**（签名与主体都变），无法用“单行 hook”收敛；强行下沉会把上游代码搬进 fork 文件，反而增大冲突，故未做。
+- **阶段 4**：`taxonomyCheckpoint` 锚点改为“`knowledge_id` 字典序最小的入库领取”，不再依赖触发文档或领取 id 顺序；同批成员变化时锚点变化并自然重算（纯缓存）。新增 `wiki_ingest_taxonomy_anchor_test.go`。
+- **阶段 5**：5.1 `handoffStage` 闭包 → `(*wikiIngestService).handoffStage`；5.2 taxonomy 段 → `runTaxonomyStage`。`ProcessWikiIngest` 1247 → 1154 行（−93）。
+  - 5.3/5.4 暂缓：尾段与 Map/Reduce 段以**上游代码为主**，且被大量闭包变量共享；迁移属于“搬上游代码”，与阶段 2 的目标相反，且 rehearsal 显示该函数体内冲突块为 0。
+- **阶段 6**：3 个 fork taxonomy 超时常量迁入 `wiki_ingest_taxonomy.go`；`WikiBatchContext` 字段未动（避免上游测试 104 处耦合失效）。
+- **阶段 7**：follow-up 节奏由 `resolveFollowUpDelay` 统一（handoff 与批尾共用）；`.env.example` 补齐 6 个 env；复核 `wiki_ingest_pass0_degradation_test.go` 只依赖 fork 自有 helper，可接受。
+  - `progress.stage` **保留**：它在 `wiki_ingest_budget.go` 的“重试上限”失败原因字符串中被读取，删除会改变用户可见文案。
+
+### 9.3 验证（均在 222 worktree `/root/weknora-refactor-wt`）
+
+- `CGO_ENABLED=1 go build ./...`：通过。
+- `go vet ./internal/application/service ./internal/container ./internal/application/repository`：通过。
+- `go test ./internal/application/repository`：通过；`go test ./internal/container`：通过。
+- `go test ./internal/application/service -run TestWiki`：失败集合与基线 `40bb1463d` **逐条一致**（仅耗时不同），可判定本次重构对测试观测行为等价。
+- `gofmt -l`：5 个未格式化文件在基线与 HEAD 完全相同（既有问题，未触碰）。
+
+### 9.4 基线遗留失败（与本重构无关，`40bb1463d` 同样失败）
+
+| 测试 | 现象 | 归因（推断） |
+|---|---|---|
+| `TestWikiIngestCostBounds/long` | 期望 5 次模型调用，实际 4 | fork 的引用候选过滤/去重缓存少一次调用，测试期望未更新 |
+| `TestWikiModelWindowSplitsCitations` | 提示词缺“尾部标记” | 候选按 name/alias 过滤，测试的 candidate 只有 Slug 无 Name，调用被整体跳过 |
+| `TestWikiMissingModelCanBeRecovered` | `no such table: wiki_ingest_stage_checkpoints` | 测试 helper `newWikiPageRetryBatch` 未 AutoMigrate 新表（生产迁移存在） |
+| `TestWikiIngestTimeoutAndClaimRecovery` | 期望 150m，实际 4h | 任务超时改为固定 4h 后测试未更新；同时暴露 9.5(3) |
+| `TestWikiMapDeadlineIsolatesSiblingsAndResumesSegments/exhausted` | 慢文档始终 `running`，不 `failed` | fork 的段级续跑/重试预算改变了终止时机 |
+
+### 9.5 复核中发现、未擅自修改的问题
+
+1. **`generateWithTemplateResult` 传参回归**：rehearsal merge 后 `callOpts` 只被计算和修改，实际传模型的是 `opts`；续写的 `callOpts.MaxTokens` 与 `responseFormatUnsupported` 的 `Format` 降级因此失效。上游 `291ca9f57` 传 `&callOpts`。本次只用 `wikiChatAttempt` 包装，未改变传参。
+2. **`scheduleStaleClaimRecheck` 丢失上游 task-id 守卫**：`24cef396b`（rehearsal 恢复）删除了 `asynq.GetTaskID` 的 `wiki-ingest-next-recheck-` 分支，并把 `wikiClaimLifetime()` 改为 `wikiClaimStaleAfter`；上游 `291ca9f57` 仍有该守卫。
+3. **领取寿命小于任务寿命**：`wikiClaimLifetime()` = `max(90m, WikiIngestTimeout()+30m)`，默认 90m；`wikiIngestTaskTimeout` 固定 4h。运行超过 90m 的任务，其领取行可被其他 worker 重新领取（持久路径靠 epoch 拒绝旧 worker 写入，不会脏写，但会重复消耗模型与时间）。上游测试 `TestWikiIngestTimeoutAndClaimRecovery` 正是在断言“寿命必须覆盖任务超时”。
+
+建议：以上三条各自独立 commit 修复，修复前先确认是否属于有意的 fork 取舍。
+
+### 9.6 未做与后续
+
+- 3b（上游 29 处 `progress != nil`）：未做，按方案留待确认。
+- 5.3/5.4（settle 尾段、Map/Reduce 段）：未做，理由见 9.2。
+- `website-docs/03-features/14-wiki.md` 的阶段 env 说明未补（文件存在既有编码损坏，改动风险高）。
