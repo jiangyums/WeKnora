@@ -2,6 +2,11 @@ package service
 
 import "time"
 
+// WikiIngestTaskTimeout bounds ONE wiki:ingest asynq attempt. Exported so the
+// container recovery path arms its recreated triggers with the same budget as
+// the enqueue paths.
+const WikiIngestTaskTimeout = 4 * time.Hour
+
 // WikiStagePolicy is a snapshot of the per-deployment tuning knobs for the
 // wiki ingest pipeline: the per-stage work budgets, the stage-boundary handoff
 // switch, directory-planning parallelism and the Pass 0 degradation threshold.

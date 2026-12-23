@@ -210,7 +210,7 @@ return 0
 	// deadline exceeded"), failing the whole document and forcing a full
 	// re-run. The per-call latency is still bounded upstream; this only
 	// stops the task from being cancelled before the Reduce phase runs.
-	wikiIngestTaskTimeout = 4 * time.Hour
+	wikiIngestTaskTimeout = WikiIngestTaskTimeout
 
 	// wikiStageTailReserve is the only slice of the delivery deadline held back
 	// from the running stage: it covers claim release, settle and terminal
@@ -3163,9 +3163,7 @@ func (s *wikiIngestService) generateWithTemplateResult(
 				if err := meter.record(ctx, 1, 0); err != nil {
 					return nil, err
 				}
-				attemptCtx, cancelAttempt := context.WithTimeout(ctx, wikiLLMCallTimeout)
-				response, callErr := chatModel.Chat(attemptCtx, msgs, opts)
-				cancelAttempt()
+				response, callErr := wikiChatAttempt(ctx, chatModel, msgs, opts)
 				denied := meter.observeAuthorization(callErr)
 				if response != nil {
 					usage := response.Usage
