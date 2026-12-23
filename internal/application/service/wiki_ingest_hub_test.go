@@ -211,9 +211,9 @@ func TestWikiSummaryGuardRepairsOnlyFailedPage(t *testing.T) {
 				require.Equal(t, 1, m.count("wiki_summary"))
 				require.Equal(t, 1, store.count("entity/beta"))
 				if !repair && round == 1 {
-					require.Equal(t, "partial", res.Status)
+					require.Equal(t, "failed", res.Status)
 					require.Equal(t, old, p.Content)
-					retryCostDocument(t, db, "partial")
+					retryCostDocument(t, db, "failed")
 					continue
 				}
 				require.Equal(t, "completed", res.Status)

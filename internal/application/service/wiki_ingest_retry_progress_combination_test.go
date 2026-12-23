@@ -239,7 +239,7 @@ func TestWikiRetryProgressCombinationExhaustionArchivesPendingPage(t *testing.T)
 		require.ErrorIs(t, db.First(&types.TaskPendingOp{}, f.id("doc")).Error, gorm.ErrRecordNotFound)
 		var result types.WikiIngestResult
 		require.NoError(t, db.First(&result).Error)
-		require.Equal(t, "partial", result.Status)
+		require.Equal(t, "failed", result.Status)
 		require.Equal(t, 1, result.PagesDone)
 		require.Equal(t, 2, result.PagesTotal)
 		require.NotEmpty(t, result.Checkpoint)

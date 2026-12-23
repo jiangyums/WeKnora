@@ -187,10 +187,13 @@ func saveWikiOutcome(
 			return err
 		}
 		fields["dead_letter_id"] = dl.ID
+		// A terminal failure stops the document for the user to review and
+		// resume manually: the queue row is deleted here (so nothing re-runs
+		// automatically) and the checkpoint keeps the applied pages, letting
+		// /wiki/retry continue from the last failure instead of restarting.
+		// It is reported as failed — not partial — so the UI never shows a
+		// half-done build as ongoing work; pages_done still records progress.
 		fields["status"] = "failed"
-		if done > 0 {
-			fields["status"] = "partial"
-		}
 		if state.Plan != nil {
 			raw, err := json.Marshal(state)
 			if err != nil {

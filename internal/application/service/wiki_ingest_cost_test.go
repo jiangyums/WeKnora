@@ -126,9 +126,7 @@ func TestWikiIngestCostBounds(t *testing.T) {
 				require.NotContains(t, result.LastError, "secret-provider-text")
 				wantStatus := "completed"
 				switch scenario {
-				case "conflict", "table", "handoff":
-					wantStatus = "partial"
-				case "auth", "checkpoint":
+				case "conflict", "table", "handoff", "auth", "checkpoint":
 					wantStatus = "failed"
 				}
 				require.Equal(t, wantStatus, result.Status)
@@ -530,7 +528,7 @@ func TestWikiDisableDuringRecoveryPreservesReceipts(t *testing.T) {
 		return nil
 	}
 	require.NoError(t, s.ProcessWikiIngest(ctx, task))
-	retryCostDocument(t, db, "partial")
+	retryCostDocument(t, db, "failed")
 	enabled := false
 	s.kbService.(*wikiLookupKBService).kb.WikiConfig.AutoGenerate = &enabled
 	// A failed archive must leave the live plan, queue and slot intact.
@@ -542,7 +540,7 @@ func TestWikiDisableDuringRecoveryPreservesReceipts(t *testing.T) {
 	require.NoError(t, s.ProcessWikiIngest(ctx, task))
 	require.Zero(t, wikiSettlementSlots(t, db, "k-1"))
 	recovery := apprepo.NewWikiRecoveryRepository(db)
-	list, err := recovery.ListDocuments(ctx, 7, "kb-1", "partial", 1, 20)
+	list, err := recovery.ListDocuments(ctx, 7, "kb-1", "failed", 1, 20)
 	require.NoError(t, err)
 	require.Len(t, list.Documents, 1)
 	require.Equal(t, 2, list.Documents[0].PagesDone)
