@@ -7,6 +7,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/Tencent/WeKnora/internal/agent"
 	"github.com/Tencent/WeKnora/internal/logger"
@@ -14,6 +15,26 @@ import (
 	"github.com/Tencent/WeKnora/internal/types"
 	"golang.org/x/sync/errgroup"
 )
+
+// wikiTaxonomyPhaseMax bounds the WHOLE directory-planning pass of one delivery
+// (chunks plus the folder-similarity embedding). The former 2-minute cap could
+// not fit more than one chunk of a large batch, so every chunk after the first
+// hit `context deadline exceeded`. The caller passes it as the stage cap (the
+// pass may use the remaining delivery budget up to it), and each completed chunk
+// is cached, so a very large batch converges across deliveries instead of
+// rerunning from chunk 1.
+const wikiTaxonomyPhaseMax = 20 * time.Minute
+
+// wikiTaxonomyChunkTimeout bounds ONE planning chunk call. Per-chunk (instead of
+// one shared deadline) means a slow provider fails only the chunk in flight; the
+// chunks already planned are checkpointed and skipped on the next delivery.
+const wikiTaxonomyChunkTimeout = 5 * time.Minute
+
+// wikiTaxonomySlotAttemptTimeout bounds ONE provider-slot attempt inside a
+// planning chunk. A healthy chunk takes 20-35s; 2 minutes leaves ample room
+// while ensuring a hung gateway is abandoned, backed off and retried on the
+// next slot with a fresh clock instead of consuming the chunk's whole budget.
+const wikiTaxonomySlotAttemptTimeout = 2 * time.Minute
 
 // wikiTaxonomyItem is one entity/concept page to be filed into the directory.
 type wikiTaxonomyItem struct {
