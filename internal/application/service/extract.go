@@ -379,7 +379,16 @@ func (s *ChunkExtractService) Handle(ctx context.Context, t *asynq.Task) error {
 	// Rate limiting is handled per model/key slot by the background model pool
 	// (1.5s cooldown per slot, exponential per-slot backoff on 4xx/5xx), so
 	// multiple models can extract concurrently instead of one global 1.5s gate.
-	graph, err := extractor.Extract(ctx, chunk.Content)
+	// A truncated reply is split and re-extracted; a chunk that still cannot
+	// parse is recorded as skipped instead of dead-lettering forever.
+	graph, err := extractGraphResilient(ctx, extractor, chunk.Content)
+	if errors.Is(err, errGraphSkipped) {
+		logger.Warnf(ctx,
+			"graph extract: chunk %s unparseable after split retry; recording skipped (graph gap)",
+			p.ChunkID)
+		graphOut["skipped"] = "unparseable_after_split"
+		return nil
+	}
 	if errors.Is(err, chatpipeline.ErrModelDeclined) {
 		// The model answered in prose (e.g. declined a table-of-contents
 		// chunk). Replaying the same input cannot help, so finish the task

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -225,6 +226,73 @@ func NewChunkBatchExtractTask(
 	return true, nil
 }
 
+// errGraphSkipped marks a batch whose extraction output could not be parsed
+// even after the split-retry below. The caller records it and completes the
+// task instead of dead-lettering the same unparseable input forever.
+var errGraphSkipped = errors.New("graph extraction skipped: unparseable after split retry")
+
+// graphParseFailureRE matches the extractor's parse-failure messages that mean
+// the model reply was truncated (finish_reason=length) or otherwise malformed.
+// Replaying the identical input cannot fix those; splitting can.
+var graphParseFailureRE = regexp.MustCompile(`(?i)parse JSON|unexpected end of JSON|invalid character|unexpected EOF`)
+
+// extractGraphResilient extracts one batch's graph. When the first call fails
+// to PARSE (truncated/malformed output), the content is split in half and each
+// half is extracted separately, then merged — a truncated reply is a size
+// problem, not a content problem. Transport/auth errors are returned for the
+// task's normal retry; a split that still cannot parse is reported as
+// errGraphSkipped so the batch is recorded instead of dead-lettered.
+func extractGraphResilient(
+	ctx context.Context,
+	extractor chatpipeline.Extractor,
+	content string,
+) (*types.GraphData, error) {
+	graph, err := extractor.Extract(ctx, content)
+	if err == nil {
+		return graph, nil
+	}
+	if !graphParseFailureRE.MatchString(err.Error()) {
+		return nil, err // transport/auth: normal retry path
+	}
+	half := len(content) / 2
+	if half < 200 {
+		return nil, errGraphSkipped
+	}
+	logger.Warnf(ctx, "graph extraction parse failed (%v); splitting content and retrying halves", err)
+	var left, right *types.GraphData
+	if g, e := extractor.Extract(ctx, content[:half]); e == nil {
+		left = g
+	} else {
+		logger.Warnf(ctx, "graph extraction left half failed: %v", e)
+	}
+	if g, e := extractor.Extract(ctx, content[half:]); e == nil {
+		right = g
+	} else {
+		logger.Warnf(ctx, "graph extraction right half failed: %v", e)
+	}
+	if left == nil && right == nil {
+		return nil, errGraphSkipped
+	}
+	merged := &types.GraphData{}
+	seenNode := make(map[string]struct{})
+	for _, src := range []*types.GraphData{left, right} {
+		if src == nil {
+			continue
+		}
+		for _, n := range src.Node {
+			if _, ok := seenNode[n.Name]; ok {
+				continue
+			}
+			seenNode[n.Name] = struct{}{}
+			merged.Node = append(merged.Node, n)
+		}
+		for _, r := range src.Relation {
+			merged.Relation = append(merged.Relation, r)
+		}
+	}
+	return merged, nil
+}
+
 // ProcessChunkBatchExtract runs ONE graph extraction over several stored
 // chunks joined into a single text, then attributes each extracted entity to
 // the chunks whose prose actually mentions it (name containment; a node no
@@ -351,7 +419,16 @@ func (s *ChunkExtractService) ProcessChunkBatchExtract(ctx context.Context, t *a
 	}
 	// Rate limiting is handled per model/key slot by the background model pool
 	// (1.5s cooldown per slot, exponential per-slot backoff on 4xx/5xx).
-	graph, err := extractor.Extract(ctx, sb.String())
+	// A truncated reply is split and re-extracted; a batch that still cannot
+	// parse is recorded as skipped instead of dead-lettering forever.
+	graph, err := extractGraphResilient(ctx, extractor, sb.String())
+	if errors.Is(err, errGraphSkipped) {
+		logger.Warnf(ctx,
+			"graph batch extract: batch %d unparseable after split retry; recording skipped (graph gap for these chunks)",
+			p.BatchIndex)
+		graphOut["skipped"] = "unparseable_after_split"
+		return nil
+	}
 	if errors.Is(err, chatpipeline.ErrModelDeclined) {
 		logger.Warnf(ctx, "graph batch extract: model declined batch %d, skipping", p.BatchIndex)
 		return nil
