@@ -203,7 +203,7 @@ func TestWikiPass0SegmentCheckpointsFlushPerSegment(t *testing.T) {
 	}
 
 	cp := newWikiStageCheckpoint(ctx, repo, claim)
-	_, _, _, err := (&wikiIngestService{}).extractCandidateSlugs(
+	_, _, _, _, _, err := (&wikiIngestService{}).extractCandidateSlugs(
 		ctx, m, "kb-1", segments, "Chinese", nil, batchCtx, cp)
 	require.NoError(t, err, "a single failed sibling segment must not fail the document")
 	require.Len(t, repo.stored, 1,

@@ -79,7 +79,7 @@ func (s *wikiIngestService) extractCandidateSlugs(
 	oldPageSlugs map[string]bool,
 	batchCtx *WikiBatchContext,
 	cp *wikiStageCheckpoint,
-) ([]extractedItem, []extractedItem, map[string]extractedItem, error) {
+) ([]extractedItem, []extractedItem, map[string]extractedItem, int, int, error) {
 	prevSlugsText := formatPreviousSlugs(oldPageSlugs)
 	granularity := types.WikiExtractionStandard
 	extractionInstructions := ""
@@ -124,8 +124,8 @@ func (s *wikiIngestService) extractCandidateSlugs(
 		return raw, nil
 	}
 
-	entities, concepts, err := s.extractCombinedAcrossSegments(
-		ctx, segments, oldPageSlugs, false, segmentParallel,
+	entities, concepts, failedSegs, totalSegs, err := s.extractCombinedAcrossSegments(
+		ctx, segments, oldPageSlugs, true, segmentParallel,
 		func(callCtx context.Context, segContent string) (string, error) {
 			return cachedGenerate(callCtx, types.WikiStagePass0, agent.WikiCandidateSlugPrompt, map[string]string{
 				"Content":             segContent,
@@ -148,7 +148,7 @@ func (s *wikiIngestService) extractCandidateSlugs(
 		},
 	)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, failedSegs, totalSegs, err
 	}
 
 	entities, concepts = s.deduplicateExtractedBatch(
@@ -167,7 +167,7 @@ func (s *wikiIngestService) extractCandidateSlugs(
 		}
 	}
 
-	return entities, concepts, slugItems, nil
+	return entities, concepts, slugItems, failedSegs, totalSegs, nil
 }
 
 // parseSegmentedExtraction parses one segment's raw extraction output exactly the

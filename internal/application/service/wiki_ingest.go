@@ -1648,6 +1648,18 @@ type WikiBatchContext struct {
 	// 引用批次）。在 Map 启动前一次性建好，之后并发 Map 只读，无需加锁。
 	// 没有持久领取（Lite/旧路径/单测）时为 nil，缓存自然禁用。
 	stageCheckpoints map[int64]*wikiStageCheckpoint
+
+	// Pass0FailedSegments / Pass0TotalSegments record how many Pass 0
+	// segments never produced extraction after every path was exhausted. The
+	// frozen plan carries them so a resumed build reports real degradation
+	// instead of a silent success.
+	Pass0FailedSegments int
+	Pass0TotalSegments  int
+
+	// pass0Degradation records per-document (failed, total) so persistMapStates
+	// can write the plan's degradation fields; a sync.Map because concurrent
+	// map workers fill it while the batch driver reads it after eg.Wait.
+	pass0Degradation sync.Map
 }
 
 // StageCheckpoint 返回某个 pending op 的 Map 阶段缓存句柄；未启用时返回 nil，

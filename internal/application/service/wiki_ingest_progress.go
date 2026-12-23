@@ -30,6 +30,13 @@ type wikiDurablePlan struct {
 	// TaxonomyDone 标记目录规划已把 folder 映射写回本计划。Map 被跳过的后续
 	// 轮次据此整体跳过规划，而不必再读一遍（已缓存的）chunk 检查点。
 	TaxonomyDone bool
+	// Degraded / Degradation 记录 Map 有多少内容没抽出来（pass0 失败段数/总数、
+	// 原因）。降级完成的构建据此向用户显式报告，而不是静默成功。
+	Degraded    bool   `json:"degraded,omitempty"`
+	Degradation string `json:"degradation,omitempty"`
+	// NeedsRemap 让下一次交付重跑 Map（只补失败段：成功段命中检查点）。
+	// /wiki/retry 对 Degraded 的文档置位，Map 完成后清除。
+	NeedsRemap bool `json:"needs_remap,omitempty"`
 }
 
 type wikiDurableDocument struct {
@@ -234,7 +241,17 @@ func (b *wikiProgressBatch) release(ctx context.Context) error {
 
 func (b *wikiProgressBatch) restored(op WikiPendingOp) bool {
 	state := b.states[op.dbID]
-	return state != nil && state.Plan != nil
+	if state == nil || state.Plan == nil {
+		return false
+	}
+	// A plan flagged needs_remap re-runs Map even though a plan exists: the
+	// user asked to fill the segments that never extracted. Checkpoints make
+	// that re-run cheap (already-extracted segments are cache hits).
+	plan, err := decodeWikiDurablePlan(state)
+	if err != nil || plan.NeedsRemap {
+		return false
+	}
+	return true
 }
 
 // seedStageCheckpoints 在 Map 启动前为每个仍归本轮的可恢复文档建好内容寻址缓存
@@ -390,12 +407,18 @@ func buildWikiPlanPayload(
 	folders []string,
 	plannedFolders map[string]string,
 	taxonomyDone bool,
+	degraded bool,
+	degradation string,
+	needsRemap bool,
 ) (json.RawMessage, []string, error) {
 	plan := wikiDurablePlan{
 		Version:        wikiIngestPlanVersion,
 		Folders:        append([]string(nil), folders...),
 		PlannedFolders: make(map[string]string),
 		TaxonomyDone:   taxonomyDone,
+		Degraded:       degraded,
+		Degradation:    degradation,
+		NeedsRemap:     needsRemap,
 	}
 	if doc != nil {
 		plan.Document = &wikiDurableDocument{
@@ -448,6 +471,13 @@ func buildWikiPlanPayload(
 	return raw, slugs, nil
 }
 
+func degradationDetail(failedSegs, totalSegs int) string {
+	if failedSegs <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("pass0: %d/%d segments failed", failedSegs, totalSegs)
+}
+
 // persistMapStates freezes each document's Map artifact as soon as Map (and the
 // identity remap) is done, before Taxonomy or Reduce run. The durable plan is
 // what lets a later delivery skip Map entirely (see restored()): without this
@@ -463,6 +493,7 @@ func (b *wikiProgressBatch) persistMapStates(
 	docs []*docIngestResult,
 	updates map[string][]SlugUpdate,
 	foldersByKID map[string][]string,
+	degradedByKID *sync.Map,
 ) {
 	if b == nil || b.repo == nil {
 		return
@@ -481,16 +512,27 @@ func (b *wikiProgressBatch) persistMapStates(
 		if failedIDs[op.dbID] || op.Op != WikiOpIngest {
 			continue
 		}
+		// A needs_remap plan is re-frozen from this round's fresh Map: the
+		// user asked to fill the segments that never extracted, and the new
+		// plan must clear the flag (and re-plan taxonomy for new slugs).
 		if state := b.states[op.dbID]; state != nil && state.Plan != nil {
-			continue // already frozen (this round, an earlier one, or a resume)
+			if plan, err := decodeWikiDurablePlan(state); err == nil && !plan.NeedsRemap {
+				continue // already frozen (this round, an earlier one, or a resume)
+			}
 		}
 		doc := docByID[op.KnowledgeID]
 		docUpdates := wikiSlugUpdatesForDocument(updates, op.KnowledgeID)
 		if doc == nil && len(docUpdates) == 0 {
 			continue
 		}
+		failedSegs, totalSegs := 0, 0
+		if v, ok := degradedByKID.Load(op.KnowledgeID); ok {
+			pair := v.([2]int)
+			failedSegs, totalSegs = pair[0], pair[1]
+		}
 		raw, slugs, err := buildWikiPlanPayload(
 			op.KnowledgeID, doc, docUpdates, foldersByKID[op.KnowledgeID], nil, false,
+			failedSegs > 0, degradationDetail(failedSegs, totalSegs), false,
 		)
 		if err != nil {
 			logger.Warnf(ctx, "wiki ingest: could not build plan for %s: %v", op.KnowledgeID, err)
@@ -642,7 +684,7 @@ func (b *wikiProgressBatch) prepareDocument(
 	if state == nil || state.Plan == nil {
 		raw, slugs, err := buildWikiPlanPayload(
 			op.KnowledgeID, doc, wikiSlugUpdatesForDocument(updates, op.KnowledgeID),
-			folders, batchCtx.PlannedFolderID, true,
+			folders, batchCtx.PlannedFolderID, true, false, "", false,
 		)
 		if err != nil {
 			return nil, nil, nil, err

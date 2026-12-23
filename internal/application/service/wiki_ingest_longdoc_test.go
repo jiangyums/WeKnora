@@ -1302,7 +1302,9 @@ func TestWikiLongDocFailureAndFallbackContracts(t *testing.T) {
 			svc.newWikiBatchContext("kb-row-guard", nil),
 		)
 		require.NoError(t, err)
-		assert.Equal(t, true, res.MapStats["pass0_fallback"])
+		// The legacy prompt now runs INSIDE pass 0 (per-segment fallback), so
+		// pass0_fallback stays false: pass 0 itself produced the extraction.
+		assert.Equal(t, false, res.MapStats["pass0_fallback"])
 		assert.GreaterOrEqual(t, len(model.promptsFor("wiki_knowledge_extract")), 3,
 			"legacy fallback must scan every segment, not a truncated prefix")
 

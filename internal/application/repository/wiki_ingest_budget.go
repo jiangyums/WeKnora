@@ -297,6 +297,24 @@ func resumeWikiCheckpoint(tx *gorm.DB, row *types.TaskPendingOp, dlID int64, att
 			return types.ErrWikiProgressOwnerGone
 		}
 		p.LockWaits = 0
+		// A build that completed with degraded segments gets a remap pass on
+		// retry: fill the segments that never extracted (their checkpoints miss,
+		// the rest hit), then re-plan taxonomy for the new slugs.
+		if len(p.Payload) > 0 {
+			var durable struct {
+				Degraded      bool   `json:"degraded,omitempty"`
+				Degradation   string `json:"degradation,omitempty"`
+				NeedsRemap    bool   `json:"needs_remap,omitempty"`
+				TaxonomyDone  bool   `json:"taxonomy_done"`
+			}
+			if err := json.Unmarshal(p.Payload, &durable); err == nil && durable.Degraded {
+				durable.NeedsRemap = true
+				durable.TaxonomyDone = false
+				if raw, merr := json.Marshal(durable); merr == nil {
+					p.Payload = raw
+				}
+			}
+		}
 		p.PendingOpID = row.ID
 		if err := tx.Create(p).Error; err != nil {
 			return err

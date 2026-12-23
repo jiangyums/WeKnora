@@ -924,7 +924,7 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
 	// Pass 0 / citations / summaries again (which today cost hours of model
 	// calls per retry on a large document).
 	if progress != nil {
-		progress.persistMapStates(ctx, pendingOps, failedOps, docResults, slugUpdates, retractFoldersByKID)
+		progress.persistMapStates(ctx, pendingOps, failedOps, docResults, slugUpdates, retractFoldersByKID, &batchCtx.pass0Degradation)
 	}
 
 	// Stage boundary: a delivery that actually ran Map hands the claim back so
@@ -1938,6 +1938,8 @@ func (s *wikiIngestService) mapOneDocument(
 		extractedConcepts []extractedItem
 		slugItems         map[string]extractedItem
 		pass0Failed       bool
+		pass0FailedSegs   int
+		pass0TotalSegs    int
 	)
 	logger.Infof(ctx, "wiki ingest: pass 0 — extracting candidate slugs for %s", knowledgeID)
 	extractSpan := s.tracker().BeginSubSpan(ctx, wikiSpan, "postprocess.wiki.extract", types.SpanKindSubSpan, types.JSONMap{
@@ -1945,7 +1947,7 @@ func (s *wikiIngestService) mapOneDocument(
 		"content_segments": len(segments),
 		"old_pages":        len(oldPageSlugs),
 	})
-	extractedEntities, extractedConcepts, slugItems, err = s.extractCandidateSlugs(
+	extractedEntities, extractedConcepts, slugItems, pass0FailedSegs, pass0TotalSegs, err = s.extractCandidateSlugs(
 		ctx, chatModel, payload.KnowledgeBaseID, segments, lang, oldPageSlugs, batchCtx, cp,
 	)
 	if err != nil {
@@ -1956,7 +1958,7 @@ func (s *wikiIngestService) mapOneDocument(
 		}
 		logger.Warnf(ctx, "wiki ingest: pass 0 failed for %s (%v) — falling back to legacy extractor", knowledgeID, err)
 		pass0Failed = true
-		extractedEntities, extractedConcepts, slugItems, err = s.extractEntitiesAndConceptsNoUpsert(
+		extractedEntities, extractedConcepts, slugItems, pass0FailedSegs, pass0TotalSegs, err = s.extractEntitiesAndConceptsNoUpsert(
 			ctx, chatModel, payload.KnowledgeBaseID, segments, lang, oldPageSlugs, batchCtx, cp,
 		)
 		if err != nil {
@@ -1967,6 +1969,29 @@ func (s *wikiIngestService) mapOneDocument(
 			s.tracker().FailSpan(cleanup, wikiSpan, "EXTRACT_FAILED", err.Error(), err)
 			return nil, nil, err
 		}
+	}
+	if batchCtx != nil {
+		batchCtx.Pass0FailedSegments, batchCtx.Pass0TotalSegments = pass0FailedSegs, pass0TotalSegs
+		batchCtx.pass0Degradation.Store(knowledgeID, [2]int{pass0FailedSegs, pass0TotalSegs})
+	}
+	// Degradation threshold: a share of segments whose content never made it
+	// in is reported as a Map failure (the op re-queues or archives) instead
+	// of a silently completed build. Unset/0 means record-only.
+	if failRatio := wikiMapDegradeFailRatio(); failRatio > 0 && pass0TotalSegs > 0 &&
+		float64(pass0FailedSegs)/float64(pass0TotalSegs)*100 >= failRatio {
+		err := fmt.Errorf("pass 0 degraded: %d/%d segments failed (%.0f%% >= %.0f%% threshold)",
+			pass0FailedSegs, pass0TotalSegs,
+			float64(pass0FailedSegs)/float64(pass0TotalSegs)*100, failRatio)
+		cleanup, stop := wikiIngestCleanupContext(ctx)
+		s.tracker().FailSpan(cleanup, extractSpan, "EXTRACT_DEGRADED", err.Error(), err)
+		s.tracker().FailSpan(cleanup, wikiSpan, "EXTRACT_DEGRADED", err.Error(), err)
+		stop()
+		return nil, nil, err
+	}
+	if pass0FailedSegs > 0 {
+		logger.Warnf(ctx,
+			"wiki ingest: doc %s pass0 degraded: %d/%d segments failed — their content is missing from this build",
+			knowledgeID, pass0FailedSegs, pass0TotalSegs)
 	}
 	// Persist the Pass 0 segment results now: a restart during the (much longer)
 	// citation pass must reuse them instead of re-extracting all segments.
@@ -2323,6 +2348,8 @@ func (s *wikiIngestService) mapOneDocument(
 		"extracted_pages":      len(extractedPages),
 		"summary_chars":        utf8.RuneCountInString(docSummary),
 		"pass0_fallback":       pass0Failed,
+		"pass0_failed_segments": pass0FailedSegs,
+		"pass0_total_segments": pass0TotalSegs,
 		"classify_batches":     batchCount,
 		"summary_preview":      previewText(docSummaryLine, 160),
 	}
@@ -2346,7 +2373,7 @@ func (s *wikiIngestService) extractEntitiesAndConceptsNoUpsert(
 	oldPageSlugs map[string]bool,
 	batchCtx *WikiBatchContext,
 	cp *wikiStageCheckpoint,
-) ([]extractedItem, []extractedItem, map[string]extractedItem, error) {
+) ([]extractedItem, []extractedItem, map[string]extractedItem, int, int, error) {
 	prevSlugsText := formatPreviousSlugs(oldPageSlugs)
 	extractionInstructions := ""
 	segmentParallel := maxLongDocSegmentConcurrency
@@ -2355,7 +2382,7 @@ func (s *wikiIngestService) extractEntitiesAndConceptsNoUpsert(
 		segmentParallel = batchCtx.SegmentParallelOrDefault(maxLongDocSegmentConcurrency)
 	}
 
-	entities, concepts, err := s.extractCombinedAcrossSegments(
+	entities, concepts, failedSegs, totalSegs, err := s.extractCombinedAcrossSegments(
 		ctx, segments, oldPageSlugs, true, segmentParallel,
 		func(callCtx context.Context, segContent string) (string, error) {
 			raw, callErr := s.generateWithTemplate(
@@ -2376,7 +2403,7 @@ func (s *wikiIngestService) extractEntitiesAndConceptsNoUpsert(
 		nil,
 	)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, failedSegs, totalSegs, err
 	}
 
 	// Dedup pre-filter is dispatched against the wiki page repo via
@@ -2400,7 +2427,7 @@ func (s *wikiIngestService) extractEntitiesAndConceptsNoUpsert(
 		}
 	}
 
-	return entities, concepts, slugItems, nil
+	return entities, concepts, slugItems, failedSegs, totalSegs, nil
 }
 
 // resolveSlugUpdateLanguage picks the language the editor prompt should write

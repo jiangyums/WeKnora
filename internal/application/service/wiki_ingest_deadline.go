@@ -60,6 +60,23 @@ func wikiStageHandoffEnabled() bool {
 	}
 }
 
+// wikiMapDegradeFailRatio returns the percentage of Pass 0 segments whose
+// failure turns a build into a Map failure instead of a recorded degradation.
+// Unset/0 means record-only: any ratio is logged and stored in the plan, but
+// never fails the document. Operators set it (e.g. 20) to stop builds that
+// silently lose too much content.
+func wikiMapDegradeFailRatio() float64 {
+	v := strings.TrimSpace(os.Getenv("WEKNORA_WIKI_MAP_DEGRADE_FAIL_RATIO"))
+	if v == "" {
+		return 0
+	}
+	ratio, err := strconv.ParseFloat(v, 64)
+	if err != nil || ratio < 0 {
+		return 0
+	}
+	return ratio
+}
+
 // wikiTaxonomyParallel bounds how many directory-planning chunks one delivery
 // runs at once. Chunks are independent because the planner no longer feeds an
 // earlier chunk's output into a later chunk's prompt, so this trades only model
