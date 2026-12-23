@@ -3,6 +3,11 @@ package service
 import (
 	"context"
 	"fmt"
+	"time"
+
+	"github.com/Tencent/WeKnora/internal/logger"
+	"github.com/Tencent/WeKnora/internal/models/chat"
+	"github.com/Tencent/WeKnora/internal/types"
 )
 
 // The helpers in this file keep the batch driver free of scattered
@@ -95,4 +100,108 @@ func (s *wikiIngestService) releaseForHandoff(
 		return fmt.Errorf("wiki ingest: %s stage handoff release: %w", stage, err)
 	}
 	return nil
+}
+
+// wikiHandoffState carries the batch-driver counters a stage handoff updates,
+// so the handoff can live outside the 1200-line ProcessWikiIngest body.
+type wikiHandoffState struct {
+	exitStatus        *string
+	claimsSettled     *bool
+	followUpScheduled *bool
+}
+
+// handoffStage ends the delivery at a stage boundary: it releases the round's
+// claims, schedules the follow-up that resumes the next stage from the durable
+// checkpoints, and records the handoff exit status. Only called when the stage
+// handoff switch is on; the default shares one delivery across stages.
+func (s *wikiIngestService) handoffStage(
+	ctx context.Context,
+	stage string,
+	payload *WikiIngestPayload,
+	progress *wikiProgressBatch,
+	pendingOps []WikiPendingOp,
+	peekedIDs []int64,
+	batchSize, maxInflight int,
+	rateLimited bool,
+	state wikiHandoffState,
+) error {
+	releaseCtx, cancelRelease := wikiIngestCleanupContext(ctx)
+	defer cancelRelease()
+	if err := s.releaseForHandoff(releaseCtx, stage, progress, pendingOps, peekedIDs); err != nil {
+		*state.exitStatus = "stage_handoff_failed"
+		return err
+	}
+	*state.claimsSettled = true
+	followUpDelay := wikiFollowUpDelay
+	if progress.deferredLock() {
+		followUpDelay = 30 * time.Second
+	}
+	if rateLimited {
+		followUpDelay = wikiRateLimitBackoff
+	}
+	followCtx, cancelFollow := wikiIngestCleanupContext(ctx)
+	payload.KnowledgeID = ""
+	*state.followUpScheduled = s.scheduleFollowUp(followCtx, *payload, followUpDelay, batchSize, maxInflight, rateLimited)
+	cancelFollow()
+	*state.exitStatus = "stage_" + stage + "_handoff"
+	logger.Infof(ctx, "wiki ingest: finished %s stage for KB %s (rows=%d); handing off to the next delivery",
+		stage, payload.KnowledgeBaseID, len(pendingOps))
+	return nil
+}
+
+// runTaxonomyStage plans the directory tree once for the whole batch before
+// Reduce and freezes the mapping into the durable plan. Each chunk is
+// checkpointed and gets its own call allowance, so a batch too large for one
+// delivery accumulates planned folders across retries instead of restarting at
+// chunk 1. When a round ran no Map and every document's plan already carries
+// its folder mapping, the whole pass is skipped: Reduce reads the mapping from
+// the plan instead.
+func (s *wikiIngestService) runTaxonomyStage(
+	ctx context.Context,
+	payload WikiIngestPayload,
+	progress *wikiProgressBatch,
+	kb *types.KnowledgeBase,
+	chatModel chat.Chat,
+	lang string,
+	batchCtx *WikiBatchContext,
+	pendingOps, restoredIngestOps []WikiPendingOp,
+	docResults []*docIngestResult,
+	slugUpdates map[string][]SlugUpdate,
+	roundRanMap bool,
+) {
+	taxonomyCtx := ctx
+	if progress != nil {
+		var contributors []types.WikiProgressClaim
+		for _, doc := range docResults {
+			contributors = append(contributors, progress.claims[progress.canonical[doc.KnowledgeID].dbID])
+		}
+		taxonomyCtx = progress.meter(ctx, contributors...)
+		progress.stage = "saving the document plan"
+	}
+	// Directory suggestions are optional. Otherwise the planner shares this
+	// delivery with Reduce and is capped to a share of the remaining time, so a
+	// stalled planner can never prevent the Map outputs already produced from
+	// being committed as pages.
+	skipTaxonomy := !roundRanMap && progress.taxonomyDoneEverywhere(pendingOps)
+	if !skipTaxonomy {
+		var stopTaxonomy context.CancelFunc
+		if s.stageHandoffEnabled() {
+			// A handoff delivery owns its stage: give Taxonomy its own budget so
+			// the planner cannot eat the delivery Reduce later needs (Reduce runs
+			// in its own delivery).
+			taxonomyCtx, stopTaxonomy = wikiPhaseContext(taxonomyCtx, s.stageTaxonomyTimeout(), 1)
+		} else {
+			taxonomyDivisor := progress.taxonomyDivisor(roundRanMap, pendingOps)
+			taxonomyCtx, stopTaxonomy = wikiPhaseContext(taxonomyCtx, wikiTaxonomyPhaseMax, taxonomyDivisor)
+		}
+		taxonomyCp := progress.taxonomyCheckpoint(batchCtx)
+		taxonomyUpdates := progress.taxonomyUpdates(ctx, restoredIngestOps, slugUpdates)
+		plan, taxonomyComplete := s.planBatchTaxonomy(taxonomyCtx, chatModel, kb, taxonomyUpdates, lang, taxonomyCp)
+		taxonomyCp.Flush()
+		stopTaxonomy()
+		batchCtx.PlannedFolderID = s.resolvePlannedFolders(ctx, kb, plan)
+		progress.persistPlannedTaxonomy(ctx, pendingOps, batchCtx.PlannedFolderID, taxonomyComplete)
+	} else {
+		logger.Infof(ctx, "wiki ingest: directory plan already complete for KB %s; skipping taxonomy", payload.KnowledgeBaseID)
+	}
 }

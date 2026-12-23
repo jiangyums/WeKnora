@@ -654,29 +654,14 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
 	// next delivery resume the next stage from its durable checkpoints. Only
 	// used when WEKNORA_WIKI_STAGE_HANDOFF is on; the default shares one
 	// delivery across stages exactly as before.
+	handoff := wikiHandoffState{
+		exitStatus:        &exitStatus,
+		claimsSettled:     &claimsSettled,
+		followUpScheduled: &followUpScheduled,
+	}
 	handoffStage := func(stage string) error {
-		releaseCtx, cancelRelease := wikiIngestCleanupContext(ctx)
-		defer cancelRelease()
-		if err := s.releaseForHandoff(releaseCtx, stage, progress, pendingOps, peekedIDs); err != nil {
-			exitStatus = "stage_handoff_failed"
-			return err
-		}
-		claimsSettled = true
-		followUpDelay := wikiFollowUpDelay
-		if progress.deferredLock() {
-			followUpDelay = 30 * time.Second
-		}
-		if rateLimited {
-			followUpDelay = wikiRateLimitBackoff
-		}
-		followCtx, cancelFollow := wikiIngestCleanupContext(ctx)
-		payload.KnowledgeID = ""
-		followUpScheduled = s.scheduleFollowUp(followCtx, payload, followUpDelay, batchSize, maxInflight, rateLimited)
-		cancelFollow()
-		exitStatus = "stage_" + stage + "_handoff"
-		logger.Infof(ctx, "wiki ingest: finished %s stage for KB %s (rows=%d); handing off to the next delivery",
-			stage, payload.KnowledgeBaseID, len(pendingOps))
-		return nil
+		return s.handoffStage(ctx, stage, &payload, progress, pendingOps, peekedIDs,
+			batchSize, maxInflight, rateLimited, handoff)
 	}
 
 	mapBase, stopMapStage := wikiPhaseContext(ctx, s.stageMapTimeout(), 1)
@@ -900,45 +885,8 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
 	// single pass assigns every new entity/concept slug a coherent category_path
 	// that reuses existing folders. Reduce then only applies the plan to pages
 	// that don't already have a category (user-curated pages are never churned).
-	taxonomyCtx := ctx
-	if progress != nil {
-		var contributors []types.WikiProgressClaim
-		for _, doc := range docResults {
-			contributors = append(contributors, progress.claims[progress.canonical[doc.KnowledgeID].dbID])
-		}
-		taxonomyCtx = progress.meter(ctx, contributors...)
-		progress.stage = "saving the document plan"
-	}
-	// Directory suggestions are optional. Each chunk is checkpointed and gets its
-	// own call allowance, so a batch too large for one delivery accumulates
-	// planned folders across retries instead of restarting at chunk 1. When a
-	// round ran no Map and every document's plan already carries its folder
-	// mapping, the whole pass is skipped: Reduce reads the mapping from the plan
-	// instead. Otherwise the planner shares this delivery with Reduce and is
-	// capped to a share of the remaining time, so a stalled planner can never
-	// prevent the Map outputs already produced from being committed as pages.
-	skipTaxonomy := !roundRanMap && progress.taxonomyDoneEverywhere(pendingOps)
-	if !skipTaxonomy {
-		var stopTaxonomy context.CancelFunc
-		if s.stageHandoffEnabled() {
-			// A handoff delivery owns its stage: give Taxonomy its own budget so
-			// the planner cannot eat the delivery Reduce later needs (Reduce runs
-			// in its own delivery).
-			taxonomyCtx, stopTaxonomy = wikiPhaseContext(taxonomyCtx, s.stageTaxonomyTimeout(), 1)
-		} else {
-			taxonomyDivisor := progress.taxonomyDivisor(roundRanMap, pendingOps)
-			taxonomyCtx, stopTaxonomy = wikiPhaseContext(taxonomyCtx, wikiTaxonomyPhaseMax, taxonomyDivisor)
-		}
-		taxonomyCp := progress.taxonomyCheckpoint(batchCtx)
-		taxonomyUpdates := progress.taxonomyUpdates(ctx, restoredIngestOps, slugUpdates)
-		plan, taxonomyComplete := s.planBatchTaxonomy(taxonomyCtx, chatModel, kb, taxonomyUpdates, lang, taxonomyCp)
-		taxonomyCp.Flush()
-		stopTaxonomy()
-		batchCtx.PlannedFolderID = s.resolvePlannedFolders(ctx, kb, plan)
-		progress.persistPlannedTaxonomy(ctx, pendingOps, batchCtx.PlannedFolderID, taxonomyComplete)
-	} else {
-		logger.Infof(ctx, "wiki ingest: directory plan already complete for KB %s; skipping taxonomy", payload.KnowledgeBaseID)
-	}
+	s.runTaxonomyStage(ctx, payload, progress, kb, chatModel, lang, batchCtx,
+		pendingOps, restoredIngestOps, docResults, slugUpdates, roundRanMap)
 
 	// Stage boundary: a delivery that still had pending ingest taxonomy work
 	// hands the claim back. An incomplete pass resumes the remaining chunks next
