@@ -77,6 +77,24 @@ func wikiMapDegradeFailRatio() float64 {
 	return ratio
 }
 
+// wikiLargePageModel returns the model ID used when a page is too large for
+// the batch's synthesis model (env override). Empty keeps the batch model.
+func wikiLargePageModel() string {
+	return strings.TrimSpace(os.Getenv("WEKNORA_WIKI_LARGE_PAGE_MODEL"))
+}
+
+// wikiLargePageChars is the stored-content size above which a page edit uses
+// the large-page model. Free/bridge models degrade badly on whole-page
+// rewrites of very large pages (table rows get dropped).
+func wikiLargePageChars() int {
+	const fallback = 30000
+	n, err := strconv.Atoi(strings.TrimSpace(os.Getenv("WEKNORA_WIKI_LARGE_PAGE_CHARS")))
+	if err != nil || n < 1000 {
+		return fallback
+	}
+	return n
+}
+
 // wikiTaxonomyParallel bounds how many directory-planning chunks one delivery
 // runs at once. Chunks are independent because the planner no longer feeds an
 // earlier chunk's output into a later chunk's prompt, so this trades only model
