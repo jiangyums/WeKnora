@@ -132,21 +132,29 @@ func (s *wikiIngestService) handoffStage(
 		return err
 	}
 	*state.claimsSettled = true
-	followUpDelay := wikiFollowUpDelay
-	if progress.deferredLock() {
-		followUpDelay = 30 * time.Second
-	}
-	if rateLimited {
-		followUpDelay = wikiRateLimitBackoff
-	}
 	followCtx, cancelFollow := wikiIngestCleanupContext(ctx)
 	payload.KnowledgeID = ""
-	*state.followUpScheduled = s.scheduleFollowUp(followCtx, *payload, followUpDelay, batchSize, maxInflight, rateLimited)
+	*state.followUpScheduled = s.scheduleFollowUp(followCtx, *payload,
+		resolveFollowUpDelay(progress, rateLimited), batchSize, maxInflight, rateLimited)
 	cancelFollow()
 	*state.exitStatus = "stage_" + stage + "_handoff"
 	logger.Infof(ctx, "wiki ingest: finished %s stage for KB %s (rows=%d); handing off to the next delivery",
 		stage, payload.KnowledgeBaseID, len(pendingOps))
 	return nil
+}
+
+// resolveFollowUpDelay picks the pacing delay for the next follow-up: the
+// normal delay, a shorter one when a slug lock was deferred (the busy page
+// becomes claimable again quickly), and the long rate-limit backoff when an
+// upstream 429 tripped.
+func resolveFollowUpDelay(progress *wikiProgressBatch, rateLimited bool) time.Duration {
+	if rateLimited {
+		return wikiRateLimitBackoff
+	}
+	if progress.deferredLock() {
+		return 30 * time.Second
+	}
+	return wikiFollowUpDelay
 }
 
 // runTaxonomyStage plans the directory tree once for the whole batch before

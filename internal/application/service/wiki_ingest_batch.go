@@ -1402,19 +1402,15 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
 
 	// Pace the follow-up: on a rate-limit trip, back off so the per-minute
 	// window can reset instead of retrying the failed docs immediately.
-	followUpDelay := wikiFollowUpDelay
-	if progress != nil && progress.lockDeferred {
-		followUpDelay = 30 * time.Second
-	}
 	if rateLimited {
-		followUpDelay = wikiRateLimitBackoff
-		logger.Warnf(ctx, "wiki ingest: KB %s hit upstream rate limiting, backing off follow-up to %s", payload.KnowledgeBaseID, followUpDelay)
+		logger.Warnf(ctx, "wiki ingest: KB %s hit upstream rate limiting, backing off follow-up to %s", payload.KnowledgeBaseID, wikiRateLimitBackoff)
 	}
 	followCtx, followCancel := wikiIngestCleanupContext(ctx)
 	// Follow-up fan-out returns to the ordinary backlog after this selected
 	// document has settled; it must not keep re-arming the consumed key.
 	payload.KnowledgeID = ""
-	followUpScheduled = s.scheduleFollowUp(followCtx, payload, followUpDelay, batchSize, maxInflight, rateLimited)
+	followUpScheduled = s.scheduleFollowUp(followCtx, payload,
+		resolveFollowUpDelay(progress, rateLimited), batchSize, maxInflight, rateLimited)
 	followCancel()
 	return nil
 }
