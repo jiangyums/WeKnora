@@ -929,7 +929,7 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
 			taxonomyDivisor := progress.taxonomyDivisor(roundRanMap, pendingOps)
 			taxonomyCtx, stopTaxonomy = wikiPhaseContext(taxonomyCtx, wikiTaxonomyPhaseMax, taxonomyDivisor)
 		}
-		taxonomyCp := progress.taxonomyCheckpoint(batchCtx, payload.KnowledgeID)
+		taxonomyCp := progress.taxonomyCheckpoint(batchCtx)
 		taxonomyUpdates := progress.taxonomyUpdates(ctx, restoredIngestOps, slugUpdates)
 		plan, taxonomyComplete := s.planBatchTaxonomy(taxonomyCtx, chatModel, kb, taxonomyUpdates, lang, taxonomyCp)
 		taxonomyCp.Flush()

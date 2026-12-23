@@ -272,26 +272,29 @@ func (b *wikiProgressBatch) seedStageCheckpoints(ctx context.Context, batchCtx *
 }
 
 // taxonomyCheckpoint 选出批级目录规划使用的阶段缓存句柄。规划覆盖整批文档，但缓存行
-// 按「文档身份」落库（tenant + kb + knowledge_id），所以只要同一个文档反复投递就会命中。
-// 优先用本次选中的文档，否则取最小的领取 id，保证跨投递的键尽量稳定；没有持久领取时返回
-// nil，规划照常执行但不缓存。
-func (b *wikiProgressBatch) taxonomyCheckpoint(
-	batchCtx *WikiBatchContext, preferred string,
-) *wikiStageCheckpoint {
+// 按「文档身份」落库（tenant + kb + knowledge_id），所以锚点只能由本批的文档集合决定：
+// 取 knowledge_id 字典序最小的入库领取，而不是跟随触发文档或领取 id 顺序。同一批文档
+// 无论由哪条队列触发、以何种顺序领取，都落到同一个锚点，跨投递命中同一批规划结果；
+// 成员变化则锚点变化、自然重算（纯缓存语义）。没有持久领取时返回 nil，规划照常执行
+// 但不缓存。
+func (b *wikiProgressBatch) taxonomyCheckpoint(batchCtx *WikiBatchContext) *wikiStageCheckpoint {
 	if b == nil || batchCtx == nil || len(b.claims) == 0 {
 		return nil
 	}
-	if op, ok := b.canonical[preferred]; ok {
-		if cp := batchCtx.StageCheckpoint(op.dbID); cp != nil {
-			return cp
+	var anchorID int64
+	anchor := ""
+	for id, claim := range b.claims {
+		if claim.Op != WikiOpIngest {
+			continue
+		}
+		if anchor == "" || claim.KnowledgeID < anchor || (claim.KnowledgeID == anchor && id < anchorID) {
+			anchor, anchorID = claim.KnowledgeID, id
 		}
 	}
-	ids := make([]int64, 0, len(b.claims))
-	for id := range b.claims {
-		ids = append(ids, id)
+	if anchor == "" {
+		return nil
 	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-	return batchCtx.StageCheckpoint(ids[0])
+	return batchCtx.StageCheckpoint(anchorID)
 }
 
 func decodeWikiDurablePlan(state *types.WikiIngestPlanState) (*wikiDurablePlan, error) {
