@@ -657,18 +657,13 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
 	handoffStage := func(stage string) error {
 		releaseCtx, cancelRelease := wikiIngestCleanupContext(ctx)
 		defer cancelRelease()
-		if progress != nil {
-			if err := progress.retry(releaseCtx, pendingOps); err != nil {
-				exitStatus = "stage_handoff_failed"
-				return fmt.Errorf("wiki ingest: %s stage handoff: %w", stage, err)
-			}
-		} else if err := s.pendingRepo.ReleaseByIDs(releaseCtx, peekedIDs); err != nil {
+		if err := s.releaseForHandoff(releaseCtx, stage, progress, pendingOps, peekedIDs); err != nil {
 			exitStatus = "stage_handoff_failed"
-			return fmt.Errorf("wiki ingest: %s stage handoff release: %w", stage, err)
+			return err
 		}
 		claimsSettled = true
 		followUpDelay := wikiFollowUpDelay
-		if progress != nil && progress.lockDeferred {
+		if progress.deferredLock() {
 			followUpDelay = 30 * time.Second
 		}
 		if rateLimited {
@@ -876,56 +871,21 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
 	// it). A round that skipped every document's Map hands the remaining budget
 	// to Taxonomy; a round that just mapped keeps the planner's cap small enough
 	// to leave room for the pages it produced.
-	roundRanMap := false
-	var restoredIngestOps []WikiPendingOp
-	if progress != nil {
-		for _, op := range pendingOps {
-			if !progress.restored(op) {
-				roundRanMap = true
-				continue
-			}
-			if op.Op == WikiOpIngest {
-				restoredIngestOps = append(restoredIngestOps, op)
-			}
-		}
-	}
+	roundRanMap, restoredIngestOps := progress.mapRoundStatus(pendingOps)
 
 	// A retract op never gets a frozen Map plan, so restored() is false for it
 	// on every delivery. Only an ingest document that actually mapped counts as
 	// "this delivery ran Map" for the stage boundary, otherwise a batch whose
 	// remaining work is a retract would hand off after Map forever and never
 	// reach Taxonomy or Reduce.
-	roundRanIngestMap := false
-	needsTaxonomy := false
-	if progress != nil {
-		for _, op := range pendingOps {
-			if op.Op != WikiOpIngest {
-				continue
-			}
-			if !progress.restored(op) {
-				roundRanIngestMap = true
-				needsTaxonomy = true
-				continue
-			}
-			state := progress.states[op.dbID]
-			if state == nil || state.Plan == nil {
-				needsTaxonomy = true
-				continue
-			}
-			if plan, err := decodeWikiDurablePlan(state); err != nil || !plan.TaxonomyDone {
-				needsTaxonomy = true
-			}
-		}
-	}
+	roundRanIngestMap, needsTaxonomy := progress.taxonomyWork(pendingOps)
 
 	// Freeze each document's Map artifact now, before Taxonomy and Reduce. The
 	// durable plan is what lets a later delivery skip Map entirely: a round that
 	// dies in Taxonomy or Reduce then resumes from the plan instead of walking
 	// Pass 0 / citations / summaries again (which today cost hours of model
 	// calls per retry on a large document).
-	if progress != nil {
-		progress.persistMapStates(ctx, pendingOps, failedOps, docResults, slugUpdates, retractFoldersByKID, &batchCtx.pass0Degradation)
-	}
+	progress.persistMapStates(ctx, pendingOps, failedOps, docResults, slugUpdates, retractFoldersByKID, &batchCtx.pass0Degradation)
 
 	// Stage boundary: a delivery that actually ran Map hands the claim back so
 	// Taxonomy and Reduce run in their own deliveries with their own budgets.
@@ -957,7 +917,7 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
 	// instead. Otherwise the planner shares this delivery with Reduce and is
 	// capped to a share of the remaining time, so a stalled planner can never
 	// prevent the Map outputs already produced from being committed as pages.
-	skipTaxonomy := progress != nil && !roundRanMap && progress.taxonomyDoneEverywhere(pendingOps)
+	skipTaxonomy := !roundRanMap && progress.taxonomyDoneEverywhere(pendingOps)
 	if !skipTaxonomy {
 		var stopTaxonomy context.CancelFunc
 		if s.stageHandoffEnabled() {
@@ -966,27 +926,16 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
 			// in its own delivery).
 			taxonomyCtx, stopTaxonomy = wikiPhaseContext(taxonomyCtx, s.stageTaxonomyTimeout(), 1)
 		} else {
-			taxonomyDivisor := 3
-			if progress != nil && len(pendingOps) > 0 && !roundRanMap {
-				taxonomyDivisor = 1
-			}
+			taxonomyDivisor := progress.taxonomyDivisor(roundRanMap, pendingOps)
 			taxonomyCtx, stopTaxonomy = wikiPhaseContext(taxonomyCtx, wikiTaxonomyPhaseMax, taxonomyDivisor)
 		}
-		var taxonomyCp *wikiStageCheckpoint
-		if progress != nil {
-			taxonomyCp = progress.taxonomyCheckpoint(batchCtx, payload.KnowledgeID)
-		}
-		taxonomyUpdates := slugUpdates
-		if progress != nil {
-			taxonomyUpdates = progress.taxonomyUpdates(ctx, restoredIngestOps, slugUpdates)
-		}
+		taxonomyCp := progress.taxonomyCheckpoint(batchCtx, payload.KnowledgeID)
+		taxonomyUpdates := progress.taxonomyUpdates(ctx, restoredIngestOps, slugUpdates)
 		plan, taxonomyComplete := s.planBatchTaxonomy(taxonomyCtx, chatModel, kb, taxonomyUpdates, lang, taxonomyCp)
 		taxonomyCp.Flush()
 		stopTaxonomy()
 		batchCtx.PlannedFolderID = s.resolvePlannedFolders(ctx, kb, plan)
-		if progress != nil {
-			progress.persistPlannedTaxonomy(ctx, pendingOps, batchCtx.PlannedFolderID, taxonomyComplete)
-		}
+		progress.persistPlannedTaxonomy(ctx, pendingOps, batchCtx.PlannedFolderID, taxonomyComplete)
 	} else {
 		logger.Infof(ctx, "wiki ingest: directory plan already complete for KB %s; skipping taxonomy", payload.KnowledgeBaseID)
 	}

@@ -240,6 +240,9 @@ func (b *wikiProgressBatch) release(ctx context.Context) error {
 }
 
 func (b *wikiProgressBatch) restored(op WikiPendingOp) bool {
+	if b == nil {
+		return false
+	}
 	state := b.states[op.dbID]
 	if state == nil || state.Plan == nil {
 		return false
