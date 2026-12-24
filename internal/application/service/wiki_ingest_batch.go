@@ -2593,6 +2593,7 @@ func (s *wikiIngestService) reduceSlugUpdatesOnce(
 	}
 
 	if summaryUpdate != nil {
+		storedChars := 0
 		page.Title = summaryUpdate.DocTitle + " - Summary"
 		body, line := summaryUpdate.SummaryBody, summaryUpdate.SummaryLine
 		if correcting, _ := ctx.Value(wikiCorrectionKey{}).(bool); exists && correcting {
@@ -2656,6 +2657,9 @@ func (s *wikiIngestService) reduceSlugUpdatesOnce(
 				line = repairedLine
 			}
 		}
+		if exists {
+			storedChars = utf8.RuneCountInString(page.Content)
+		}
 		page.Content = body
 		page.Summary = line
 		page.PageType = types.WikiPageTypeSummary
@@ -2672,16 +2676,17 @@ func (s *wikiIngestService) reduceSlugUpdatesOnce(
 		}
 		if exists {
 			// A summary rewrite can drop table rows: the page kept its previous
-			// body. For summary pages the stored version is the fuller one and
-			// the new Map summary is a regeneration, not new evidence - accept
-			// the stored page and let the document complete instead of burning
-			// the whole-page rewrite budget on every retry.
+			// body. For very large summary pages the stored version is the
+			// fuller one and the new Map summary is a regeneration, not new
+			// evidence - accept the stored page and let the document complete
+			// instead of burning repair and retry budget. Smaller pages keep
+			// the normal repair loop.
 			_, writeErr := s.wikiService.UpdatePage(ctx, page)
 			updateDeferred, err = classifyWikiPageWrite(writeErr)
-			if updateDeferred {
+			if updateDeferred && storedChars > wikiLargePageChars() {
 				logger.Warnf(ctx,
-					"wiki ingest: summary page %s rewrite refused; keeping the stored (fuller) version",
-					slug)
+					"wiki ingest: large summary page %s (%d chars) rewrite refused; keeping the stored (fuller) version",
+					slug, storedChars)
 				updateDeferred = false
 			}
 		} else {
