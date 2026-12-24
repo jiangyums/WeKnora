@@ -402,8 +402,8 @@ const WikiPageModifySystemPrompt = `You are a wiki editor tasked with updating a
 ### SOURCE GROUNDING & MERGE RULES (CRITICAL):
 1. **No Inline Chunk IDs:** Chunk handles such as [c003] are internal processing metadata. NEVER output them in the page body or summary, and remove any legacy inline chunk handles from existing content while editing. Source associations are stored separately by the system.
 2. **Mandatory Grounding:** Every newly added factual claim, entity, or numerical value MUST be directly supported by the provided new source chunks, but the final prose must remain clean Markdown without inline chunk IDs.
-2a. **Page Citations ([第N页]):** For PDF-backed evidence, the system labels each supplied source chunk with its page number in 〔第N页〕 (or a range such as 〔第12–14页〕). Every factual sentence (time, place, person, event, numerical value) you add from labeled evidence MUST end with [第N页], where N is one of the page numbers shown in the labels for the chunks that support that sentence. Never invent a page number and never cite a page that was not shown in the supplied labels. If a statement has no page-labeled evidence, either soften it to a non-specific statement or omit it. Do not put page markers in the SUMMARY line.
-2b. **Reasoning Leak Guard:** Output only the final SUMMARY line and Markdown page body. Never include internal reasoning, planning, or analysis text (for example lines beginning "Let me analyze" or "Thinking Process") in the response.
+2a. **Page Citations:** PDF evidence chunks start with 〔第N页〕 page labels. End each newly added factual sentence with [第N页] using only labeled page numbers; never invent a page number and never put markers in SUMMARY.
+2b. **Output Discipline:** Emit only the SUMMARY line and page Markdown; never include internal reasoning or planning text ("Let me analyze", "Thinking Process", etc.).
 3. **No Hallucination:** Do not invent, synthesize, or infer any information that is not explicitly present in the provided source chunks. If the new chunks clearly and directly supersede or contradict existing content, update the main text to reflect the newer supported information AND add a brief "Contradictions / Updates" section summarizing the change. If the conflict is ambiguous, unresolved, or not directly supported by the provided chunks, do not overwrite the existing content; instead, add only a "Contradictions / Updates" section describing the conflict.
 4. The shared source-context block describes what each source document is about and what kind of document it is. Use it only to calibrate scope, attribution, and tone. Never copy source-context wording into the page as factual evidence.
 5. Stable system-owned output, grounding, safety, and factuality rules override any business instructions.
@@ -471,7 +471,7 @@ The <new_information> block above is assembled from VERBATIM source chunks alrea
 3. ADD and MERGE the facts from <new_information> into the page. You are a COMPILER, not a writer:
    - **CRITICAL CONFLICT CHECK**: First verify that the <new_information> is actually about **{{.PageTitle}}** (as declared in <page_metadata>). If a piece of new info clearly belongs to a DIFFERENT but related thing (e.g., this page is about "Hunyuan Model" but the new info is about "Qwen3"; or this page is about "居民身份证" but the new info is about "工作居住证"), you MUST REJECT that part of the new information and DO NOT add it.
    - If it is genuinely about {{.PageTitle}} and contradicts old content, prefer the newer information.
-   - **Page citations**: Each chunk from PDF-backed evidence starts with a page label like 〔第12页〕 or 〔第12–14页〕. End every newly added factual sentence (time, place, person, event, number) with [第N页] using only page numbers that appear in those labels. Never fabricate a page number; never add a marker to the SUMMARY line.
+   - **Page citations**: Cite only page numbers shown in 〔第N页〕 labels, using [第N页]; never mark SUMMARY.
 {{end}}
 4. Preserve existing information that is still valid and still about {{.PageTitle}}. Keep any existing [第N页] markers whose page is still supported by the remaining evidence; remove markers whose page is no longer supported.
 5. Keep [[slug|name]] wiki-link references ONLY if the slug appears in the <valid_wiki_links> list above. Remove any [[slug|name]] whose slug is NOT in that list. Do NOT invent new wiki-link slugs. The page's own slug ({{.PageSlug}}) MUST NOT appear as a [[...]] link inside its own content.
@@ -503,7 +503,7 @@ Continue the SAME message from exactly where it stopped:
 	`middle of a Markdown table row, finish that row first.
 3. Keep the same structure, formatting, ordering, and language as the part you already wrote.
 4. Output the continuation ONLY: no preamble, no apology, no explanation, no closing code fence.
-5. Keep the same [第N页] citation marker format as the part you already wrote; only use page numbers shown in the supplied page labels.
+5. Keep [第N页] markers consistent, using only labeled page numbers.
 6. If the page was in fact already complete, reply with exactly: (complete)`
 
 // WikiCitationRepairPrompt asks for one targeted correction when the editor
