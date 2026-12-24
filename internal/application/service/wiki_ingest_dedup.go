@@ -10,6 +10,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/searchutil"
 	"github.com/Tencent/WeKnora/internal/types"
+	"golang.org/x/text/unicode/norm"
 )
 
 // Pre-filtering candidate existing pages before the dedup LLM call.
@@ -278,6 +279,73 @@ func identityClaimString(v interface{}) string {
 	}
 }
 
+var wikiSlugVowelFold = strings.NewReplacer(
+	"\u00fc", "v", // ü
+	"\u01d6", "v", // ǖ
+	"\u01d8", "v", // ǘ
+	"\u01da", "v", // ǚ
+	"\u01dc", "v", // ǜ
+)
+
+// normalizeWikiSlugCharset canonicalizes a freshly proposed slug to the
+// stored slug alphabet: lowercase ASCII letters/digits, '/', '-' and CJK.
+// Spaces, underscores and apostrophes become hyphens; accents are folded to
+// ASCII (ü -> v, é -> e) and other punctuation is dropped. Without this a
+// model can persist slugs like "concept/funü rujiang tiaojian" or
+// "entity/shi'er-lian" that break URL routing and link parsing later.
+func normalizeWikiSlugCharset(slug string) string {
+	slug = strings.ToLower(strings.TrimSpace(slug))
+	if slug == "" {
+		return ""
+	}
+	decomposed := norm.NFKD.String(wikiSlugVowelFold.Replace(slug))
+	var out strings.Builder
+	for _, r := range decomposed {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '/', r == '-':
+			out.WriteRune(r)
+		case unicode.IsSpace(r), r == '_', r == '\'':
+			out.WriteRune('-')
+		case unicode.Is(unicode.Mn, r):
+			// combining mark from NFKD: already represented by its base rune
+		case unicode.Is(unicode.Han, r):
+			out.WriteRune(r)
+		default:
+			// drop remaining punctuation/symbols
+		}
+	}
+	segments := strings.Split(out.String(), "/")
+	for i, seg := range segments {
+		for strings.Contains(seg, "--") {
+			seg = strings.ReplaceAll(seg, "--", "-")
+		}
+		segments[i] = strings.Trim(seg, "-")
+	}
+	return strings.Trim(strings.Join(segments, "/"), "/")
+}
+
+// normalizeWikiSlug canonicalizes the slug charset and rewrites its first
+// segment to match the extracted page type. Existing-page slugs are preserved
+// by exact/merge targets, so those are resolved before this helper runs.
+func normalizeWikiSlug(slug, pageType string) string {
+	original := strings.TrimSpace(slug)
+	normalized := normalizeWikiSlugCharset(original)
+	if normalized == "" {
+		return original
+	}
+	return normalizeWikiSlugPrefix(normalized, pageType)
+}
+
+// normalizeWikiSlugLoose canonicalizes the charset (existing pages are
+// already clean) and fixes only prefixes outside real wiki namespaces.
+func normalizeWikiSlugLoose(slug, pageType string) string {
+	normalized := normalizeWikiSlugCharset(slug)
+	if normalized == "" {
+		return slug
+	}
+	return normalizeWikiSlugPrefixLoose(normalized, pageType)
+}
+
 // normalizeWikiSlugPrefix rewrites a freshly proposed slug so its first
 // segment matches the extracted page type. Models occasionally emit
 // "concept/foo" for an entity item or invent a prefix like "event/foo";
@@ -476,7 +544,7 @@ func (s *wikiIngestService) stabilizeExtractedIdentities(
 		} else if target := mergeTargets[originalSlug]; target != "" {
 			item.Slug = target
 		} else {
-			item.Slug = normalizeWikiSlugPrefix(item.Slug, pageType)
+			item.Slug = normalizeWikiSlug(item.Slug, pageType)
 		}
 		identity := normalizeWikiIdentityTitle(item.Name)
 		if !authoritative {
@@ -756,8 +824,8 @@ func (s *wikiIngestService) remapSlugUpdatesByIdentity(
 	for _, updates := range slugUpdates {
 		for _, u := range updates {
 			if u.Type == types.WikiPageTypeEntity || u.Type == types.WikiPageTypeConcept {
-				u.Slug = normalizeWikiSlugPrefixLoose(u.Slug, u.Type)
-				u.Item.Slug = normalizeWikiSlugPrefixLoose(u.Item.Slug, u.Type)
+				u.Slug = normalizeWikiSlugLoose(u.Slug, u.Type)
+				u.Item.Slug = normalizeWikiSlugLoose(u.Item.Slug, u.Type)
 				title := u.Item.Name
 				if title == "" {
 					title = u.Slug

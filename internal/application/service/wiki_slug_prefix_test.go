@@ -7,6 +7,31 @@ import (
 	"github.com/Tencent/WeKnora/internal/types"
 )
 
+func TestNormalizeWikiSlugCharset(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"concept/funü rujiang tiaojian", "concept/funv-rujiang-tiaojian"},
+		{"entity/shi'er-lian", "entity/shi-er-lian"},
+		{"entity/wang-judé", "entity/wang-jude"},
+		{"concept/gongchanzhuyi-lian'aiguan", "concept/gongchanzhuyi-lian-aiguan"},
+		{"concept/fünu-koushou-shi", "concept/fvnu-koushou-shi"},
+		{"concept/funü laodong  baohu", "concept/funv-laodong-baohu"},
+		{"entity/zhongxudui-xumulián", "entity/zhongxudui-xumulian"},
+		{"concept/中文-slug", "concept/中文-slug"},
+		{"  entity/Upper-Case  ", "entity/upper-case"},
+	}
+	for _, tc := range cases {
+		if got := normalizeWikiSlugCharset(tc.in); got != tc.want {
+			t.Errorf("normalizeWikiSlugCharset(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+	if got := normalizeWikiSlug("concept/funü rujiang tiaojian", types.WikiPageTypeConcept); got != "concept/funv-rujiang-tiaojian" {
+		t.Errorf("normalizeWikiSlug = %q", got)
+	}
+	if got := normalizeWikiSlug("event/1953 jiehun", types.WikiPageTypeEntity); got != "entity/1953-jiehun" {
+		t.Errorf("normalizeWikiSlug wrong prefix = %q", got)
+	}
+}
+
 func TestNormalizeWikiSlugPrefix(t *testing.T) {
 	cases := []struct {
 		slug, pageType, want string
@@ -49,6 +74,11 @@ func TestStabilizeExtractedIdentitiesFixesWrongSlugPrefix(t *testing.T) {
 		[]extractedItem{{Name: "白菜下窖", Slug: "concept/baicai-xiajiao"}}, nil, nil, &WikiBatchContext{})
 	if len(got) != 1 || got[0].Slug != "entity/baicai-xiajiao" {
 		t.Fatalf("stabilized = %#v, want entity/baicai-xiajiao", got)
+	}
+	got = svc.stabilizeExtractedIdentities(context.Background(), "kb-1", types.WikiPageTypeConcept,
+		[]extractedItem{{Name: "妇女入疆条件", Slug: "concept/funü rujiang tiaojian"}}, nil, nil, &WikiBatchContext{})
+	if len(got) != 1 || got[0].Slug != "concept/funv-rujiang-tiaojian" {
+		t.Fatalf("stabilized charset = %#v, want concept/funv-rujiang-tiaojian", got)
 	}
 }
 

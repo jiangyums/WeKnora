@@ -29,8 +29,9 @@ APP_ENV="$NATIVE_DIR/app.env"
 LLAMA_BIN=/home/jiang/llamAmpere/llama-server
 LLAMA_PORT=8080
 # 小模型上下文：200K。256K 在 RTX 3090（24G）上加载后只剩 ~4.6G 余量，
-# prefill 的 4096 行 ubatch 会被迫降到 2048（需 ~5.1G scratch）；200K 约省
-# 1.1G KV（~18 KiB/token，sjkvarn4 4-bit 稀疏），让 ubatch 回到 4096。
+# prefill 的 4096 行 ubatch 会被迫降到 2048（需 ~5.1G scratch）。200K 实测
+# 空闲显存约 +0.7G（QSA/SJ-KVaRN 稀疏 KV，非线性于 ctx），关键收益是
+# ubatch 回到 4096：长 prompt 预填充不再被腰斩。
 SMALL_CTX=204800
 # --ple 指向同一模型的第二个分片（IQ3 首片 + UD-Q4_K_XL 次片）。
 # draft 无需显式参数：llama-server 会按模型元数据自动启用 Qwen4 DFlash2。
