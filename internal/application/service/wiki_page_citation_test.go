@@ -106,9 +106,9 @@ func TestListPageEvidenceOrdersBySourceRefThenPage(t *testing.T) {
 	chunkPlain := &types.Chunk{ID: "c-plain", TenantID: 7, KnowledgeID: "doc-c", IsEnabled: true, Content: "无定位正文"}
 	repo := &citedChunkRepo{
 		byID: map[string][]*types.Chunk{
-			"c-b5":   {chunkB5},
-			"c-b2":   {chunkB2},
-			"c-a9":   {chunkA9},
+			"c-b5":    {chunkB5},
+			"c-b2":    {chunkB2},
+			"c-a9":    {chunkA9},
 			"c-plain": {chunkPlain},
 		},
 	}

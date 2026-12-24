@@ -1242,6 +1242,8 @@ export default {
       citationSourceMissing: 'Citation source not found',
       citationSourceDegraded: 'Some citation pages were invalid and removed',
       citationsLegacyHint: 'Legacy build: no inline citations for this page yet',
+      evidenceTitle: 'Evidence list',
+      evidencePage: 'Page {page}',
       graphEmpty: 'Loading graph...',
       fitView: 'Fit to View',
       indexTitle: 'Index',

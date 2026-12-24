@@ -219,6 +219,9 @@
               <div v-if="!editingPage && citationHint" class="wiki-citation-hint">
                 {{ citationHint }}
               </div>
+              <WikiPageEvidence v-if="!editingPage && showEvidence" :kb-id="knowledgeBaseId"
+                :slug="selectedPage.slug" :source-refs="selectedPage.source_refs"
+                :enabled="showEvidence" @open="openEvidenceItem" />
 
               <!-- Inline markdown editor (canEdit only). Saves are guarded by
                    the page version captured at edit start; the backend answers
@@ -428,6 +431,7 @@ import { useWikiReaderNavigation } from './useWikiReaderNavigation'
 import { sanitizeMarkdownHTML } from '@/utils/security'
 import WikiSourceNotes from './WikiSourceNotes.vue'
 import WikiMarkdownBody from './WikiMarkdownBody.vue'
+import WikiPageEvidence from './WikiPageEvidence.vue'
 import WikiEmptyState from './WikiEmptyState.vue'
 import picturePreview from '@/components/picture-preview.vue'
 import WikiRevisionDrawer from './WikiRevisionDrawer.vue'
@@ -438,7 +442,7 @@ import { formatDate, getPageIcon, wikiPageTypeLabel } from './wikiPageTypes'
 import { hasAlignedCitations, linkCitationMarkers, countCitationMarkers } from './wikiCitations'
 import { parseSourceLocators } from '@/utils/sourceLocator'
 import type { ReferenceSourceTarget } from '@/utils/referenceSources'
-import type { WikiCitationEntry } from '@/api/wiki'
+import type { WikiCitationEntry, WikiEvidenceItem } from '@/api/wiki'
 import { getKnowledgeDetails } from '@/api/knowledge-base'
 import { useAssistantStore } from '@/stores/assistant'
 import AssistantButton from '@/components/assistant/AssistantButton.vue'
@@ -678,6 +682,16 @@ function onCitationSourceUnavailable() {
   MessagePlugin.warning(t('knowledgeEditor.wikiBrowser.citationSourceMissing'))
 }
 
+function sourceTitle(docId: string): string {
+  return sourceRefTitleCache[docId] || parsedSourceRefs.value.find(ref => ref.id === docId)?.title || ''
+}
+
+function showCitationSource(target: ReferenceSourceTarget) {
+  citationSourceTarget.value = target
+  citationSourceKey.value++
+  citationSourceVisible.value = true
+}
+
 async function openWikiCitation(payload: { index: number; page: number }) {
   const page = selectedPage.value
   if (!page) return
@@ -687,8 +701,8 @@ async function openWikiCitation(payload: { index: number; page: number }) {
     if (seq !== citationRequestSeq) return
     const source = res?.data ?? res
     if (!source?.doc_id) throw new Error('missing citation source')
-    const docTitle = sourceRefTitleCache[source.doc_id] || parsedSourceRefs.value.find(ref => ref.id === source.doc_id)?.title || ''
-    citationSourceTarget.value = {
+    const docTitle = sourceTitle(source.doc_id)
+    showCitationSource({
       knowledgeId: source.doc_id,
       knowledgeBaseId: props.knowledgeBaseId,
       title: docTitle,
@@ -697,13 +711,26 @@ async function openWikiCitation(payload: { index: number; page: number }) {
       chunkType: 'text',
       content: source.quote || '',
       locators: parseSourceLocators(source.locators),
-    }
-    citationSourceKey.value++
-    citationSourceVisible.value = true
+    })
   } catch (e) {
     if (seq !== citationRequestSeq) return
     MessagePlugin.warning(t('knowledgeEditor.wikiBrowser.citationSourceMissing'))
   }
+}
+
+function openEvidenceItem(item: WikiEvidenceItem) {
+  if (!selectedPage.value) return
+  const docTitle = sourceTitle(item.doc_id)
+  showCitationSource({
+    knowledgeId: item.doc_id,
+    knowledgeBaseId: props.knowledgeBaseId,
+    title: docTitle,
+    fileName: docTitle,
+    chunkId: item.chunk_id,
+    chunkType: 'text',
+    content: item.quote || '',
+    locators: parseSourceLocators(item.locators),
+  })
 }
 
 const imagePreviewVisible = ref(false)
@@ -755,11 +782,21 @@ const citationHint = computed(() => {
     return t('knowledgeEditor.wikiBrowser.citationSourceDegraded')
   }
   if (page.page_type === 'entity' || page.page_type === 'concept') {
-    return countCitationMarkers(page.content || '') > 0 || (page.source_refs?.length || 0) > 0
+    return (page.source_refs?.length || 0) > 0
       ? t('knowledgeEditor.wikiBrowser.citationsLegacyHint')
       : ''
   }
   return ''
+})
+
+// Legacy pages without aligned inline citations show the page-level evidence
+// list built from chunk_refs (if any).
+const showEvidence = computed(() => {
+  const page = selectedPage.value
+  if (!page || editingPage.value) return false
+  if (page.page_type !== 'entity' && page.page_type !== 'concept') return false
+  if (hasAlignedCitations(page.content || '', page.citations as WikiCitationEntry[] | undefined)) return false
+  return (page.source_refs?.length || 0) > 0
 })
 
 const getTypeLabel = (type: string) => wikiPageTypeLabel(type, t)

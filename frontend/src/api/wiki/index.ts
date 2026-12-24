@@ -213,6 +213,27 @@ export function getWikiCitationSource(
   return get(`/api/v1/knowledgebase/${kbId}/wiki/sources/${encodeSlugPath(slug)}?${query.toString()}`);
 }
 
+export interface WikiEvidenceItem {
+  chunk_id: string;
+  doc_id: string;
+  page?: number;
+  quote?: string;
+  locators?: Array<Record<string, unknown>>;
+}
+
+export interface WikiEvidenceList {
+  slug: string;
+  has_chunk_refs: boolean;
+  items: WikiEvidenceItem[];
+  total: number;
+}
+
+// getWikiPageEvidence returns the page-level source chunks recorded in
+// chunk_refs. Used by legacy pages that have no inline [第N页] citations.
+export function getWikiPageEvidence(kbId: string, slug: string) {
+  return get(`/api/v1/knowledgebase/${kbId}/wiki/evidence/${encodeSlugPath(slug)}`);
+}
+
 // WikiPageUpdatePayload is a partial update: absent fields keep their stored
 // value. `version` is the optimistic-lock guard — send the version the page
 // had when the user started editing; the backend answers 409 (with

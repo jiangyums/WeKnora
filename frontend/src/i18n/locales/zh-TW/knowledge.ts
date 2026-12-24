@@ -730,6 +730,8 @@ export default {
       citationSourceMissing: '找不到對應出處',
       citationSourceDegraded: '部分出處頁碼無效，已移除標記',
       citationsLegacyHint: '舊版建構：本頁尚無逐行出處',
+      evidenceTitle: '證據列表',
+      evidencePage: '第{page}頁',
       graphEmpty: '載入圖譜中...',
       fitView: '適應螢幕',
       indexTitle: '索引',

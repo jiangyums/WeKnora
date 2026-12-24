@@ -730,6 +730,8 @@ export default {
       citationSourceMissing: 'Источник не найден',
       citationSourceDegraded: 'Некоторые номера страниц были недействительны и удалены',
       citationsLegacyHint: 'Старая сборка: постраничные источники для этой страницы недоступны',
+      evidenceTitle: 'Список доказательств',
+      evidencePage: 'Стр. {page}',
       graphEmpty: 'Загрузка графа...',
       fitView: 'По размеру экрана',
       indexTitle: 'Индекс',

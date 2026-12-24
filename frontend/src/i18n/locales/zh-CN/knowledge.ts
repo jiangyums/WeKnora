@@ -730,6 +730,8 @@ export default {
       citationSourceMissing: '未找到对应出处',
       citationSourceDegraded: '部分出处页码无效，已移除标记',
       citationsLegacyHint: '旧版构建：本页暂无逐行出处',
+      evidenceTitle: '证据列表',
+      evidencePage: '第{page}页',
       graphEmpty: '加载图谱中...',
       fitView: '适应屏幕',
       indexTitle: '索引',

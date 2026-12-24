@@ -730,6 +730,8 @@ export default {
       citationSourceMissing: '해당 출처를 찾을 수 없습니다',
       citationSourceDegraded: '일부 출처 페이지 번호가 유효하지 않아 삭제했습니다',
       citationsLegacyHint: '이전 버전 빌드: 이 페이지에는 줄별 출처가 없습니다',
+      evidenceTitle: '근거 목록',
+      evidencePage: '{page}쪽',
       graphEmpty: '그래프 로딩 중...',
       fitView: '화면에 맞춤',
       indexTitle: '인덱스',
