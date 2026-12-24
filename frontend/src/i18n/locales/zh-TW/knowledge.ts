@@ -1233,6 +1233,9 @@ export default {
     stageFailed: '{stage}階段失敗',
     copyError: '複製錯誤資訊',
     stat: {
+      graphBackfill: '圖譜補跑',
+      graphBackfillValue: '{done}/{total} · 執行中',
+      graphBackfillDone: '{done}/{total} · 完成',
       duration: '耗時',
       attempt: '嘗試',
       tasks: '後台任務',

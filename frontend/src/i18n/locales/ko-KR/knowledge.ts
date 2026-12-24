@@ -1233,6 +1233,9 @@ export default {
     stageFailed: '{stage} 단계 실패',
     copyError: '오류 정보 복사',
     stat: {
+      graphBackfill: '그래프 재실행',
+      graphBackfillValue: '{done}/{total} · 실행 중',
+      graphBackfillDone: '{done}/{total} · 완료',
       duration: '소요 시간',
       attempt: '시도',
       tasks: '백그라운드 작업',

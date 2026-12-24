@@ -1233,6 +1233,9 @@ export default {
     stageFailed: 'Этап «{stage}» завершился с ошибкой',
     copyError: 'Скопировать детали ошибки',
     stat: {
+      graphBackfill: 'Дозапуск графа',
+      graphBackfillValue: '{done}/{total} · выполняется',
+      graphBackfillDone: '{done}/{total} · готово',
       duration: 'Длительность',
       attempt: 'Попытка',
       tasks: 'Фоновые задачи',

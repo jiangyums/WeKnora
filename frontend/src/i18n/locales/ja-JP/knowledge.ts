@@ -496,6 +496,9 @@ export default {
     stageFailed: '{stage}が失敗しました',
     copyError: 'エラー情報をコピー',
     stat: {
+      graphBackfill: 'グラフ再実行',
+      graphBackfillValue: '{done}/{total} · 実行中',
+      graphBackfillDone: '{done}/{total} · 完了',
       duration: '所要時間',
       attempt: '試行',
       tasks: 'バックグラウンドタスク',
