@@ -38,6 +38,7 @@ var leakedWikiReasoningMarkers = []string{
 	"Let me carefully",
 	"Let me process",
 	"Thinking Process",
+	"The task:",
 	"<think",
 	"</think",
 }
