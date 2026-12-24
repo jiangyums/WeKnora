@@ -219,3 +219,19 @@ RefileWikiRootPages(ctx, kbID string, tenantID uint64, req {cursor, limit, dryRu
 2. 回填是否默认排除 `last_edit_source` 为用户/手动的页面？——建议排除，`force=true` 才包含。
 3. 出处校验越界时采用「修复 1 次 + 剥离并显式降级」还是原计划的「拒写该页」？——建议前者，避免单页拖入整篇终态失败。
 4. 13 个泄漏思考过程的页面：立即用维护能力重建，还是先人工重写高频页？
+
+## 8. 证据列表页码修复（2026-12-24 完成）
+
+**根因**（两个独立问题）：
+
+1. **无页码条目（9196 条引用，27%）**：扫描版 PDF（mineru_cloud + `pdf_force_scanned`）经 `sourceloc.Align` 对齐后，照片页/目录页等区间无 locator，按设计不猜页码。
+2. **条目缺失（3402 条引用，269 页）**：wiki 页 `chunk_refs` 指向已不存在的 chunk（重新解析换 ID 所致），证据列表静默少条目。
+
+**修复**：
+
+- **数据回填（A）**：解析器切分时写入的 `<!-- Original PDF pages X-Y -->` 标记是解析器自身 ground truth；按标记给 2494 个无 locator 的 chunk 填粗粒度页码（区间起始页，`source_id=marker:pages-X-Y`，`mapping=coarse`）。222 上 dry-run 覆盖 100%，回填后引用页码覆盖 25093 → 34283。备份 `/tmp/locator_backfill_backup.txt`。
+- **代码修复（B）**：`fillCoarseMarkerLocators`（`knowledge_source_locators.go`）在切分后对 locator 为空的 child/parent chunk 填 coarse locator，精确 locator 优先；新解析不再产生零页 chunk。
+- **前端兜底（C）**：证据面板 `page=0` 显示「页码未知」（6 语言 i18n）。
+- **死引用（D）**：按决策保留不动。
+
+**验收**：`entity/ertuan` 215/215 有页码、`concept/jiceng-dangzuzhi` 450/450、全库 live chunk 无 locator=0；app/UI 均健康。提交 `2551c9469`+`bf541481b`，222 部署完成。
