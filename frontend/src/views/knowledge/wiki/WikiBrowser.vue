@@ -1,7 +1,7 @@
 <template>
   <div class="wiki-browser">
     <WikiGraphView ref="graphView" :key="knowledgeBaseId" :active="view === 'graph'"
-      :knowledge-base-id="knowledgeBaseId" :render-markdown="renderMarkdown" @preview-image="openImagePreview">
+      :knowledge-base-id="knowledgeBaseId" :render-markdown="renderGraphMarkdown" @preview-image="openImagePreview">
       <template #recovery>
         <WikiDocumentRecovery ref="recoveryPanel" :knowledge-base-id="knowledgeBaseId" :can-edit="canEdit"
           @open-source-doc="id => emit('open-source-doc', id)" @open-page="navigateToSlug" @retried="loadStats" />
@@ -719,7 +719,7 @@ function closeImagePreview() {
   imagePreviewUrl.value = ''
 }
 
-function renderMarkdown(content: string): string {
+function renderMarkdown(content: string, linkCitations = true): string {
   // Pre-process wiki links [[slug|name]] to custom HTML tags
   let preprocessed = content.replace(/\[\[([^\]]+)\]\]/g, (_, inner: string) => {
     const pipeIdx = inner.indexOf('|')
@@ -728,11 +728,18 @@ function renderMarkdown(content: string): string {
     return `<a href="#" class="wiki-content-link" data-slug="${slug}">${display}</a>`
   })
   // Render inline [第N页] page markers as citation chips (code blocks are
-  // left untouched by the helper).
-  preprocessed = linkCitationMarkers(preprocessed)
+  // left untouched by the helper). Views without a per-page citation context
+  // (index, graph drawer) pass false to keep markers as plain text.
+  if (linkCitations) preprocessed = linkCitationMarkers(preprocessed)
 
   const html = marked.parse(preprocessed, { breaks: true, async: false, renderer: wikiRenderer }) as string
   return sanitizeMarkdownHTML(html)
+}
+
+// The graph drawer renders arbitrary pages, so it keeps markers as plain text
+// rather than chips that would resolve against the reader's selected page.
+function renderGraphMarkdown(content: string): string {
+  return renderMarkdown(content, false)
 }
 
 // Shown under the reader body when the page has no usable inline citations:
@@ -797,7 +804,7 @@ const backLabel = computed(() => {
 // indexMarkdown grows (initial intro load or a loadMore section append).
 const renderedIndexMarkdown = computed(() => {
   if (!indexMarkdown.value) return ''
-  return renderMarkdown(indexMarkdown.value)
+  return renderMarkdown(indexMarkdown.value, false)
 })
 
 // True while another section or page is available to load. Starts true

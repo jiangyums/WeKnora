@@ -160,7 +160,7 @@ RefileWikiRootPages(ctx, kbID string, tenantID uint64, req {cursor, limit, dryRu
 
 ### B3 链接目标（点开原文）
 
-- 端点：`GET /api/v1/knowledgebase/:kb_id/wiki/pages/*slug/source?index=<citation index>`（可选 `?doc_id=&page=` 供页面直接引用）
+- 端点：`GET /api/v1/knowledgebase/:kb_id/wiki/sources/*slug?index=<citation index>`（可选 `?doc_id=&page=` 供页面直接引用；**实现调整**：放在 `/sources/*slug` 而非 `/pages/*slug/source`，因 gin 不允许在通配段 `*slug` 下再挂子路径）
   - 校验：页面存在；`doc_id` ∈ 页面 `source_refs`（或 `citations[].candidates`）；返回 `{doc_id, page, chunk_ids, locator}` 或直接 302 到现有文档预览/文件代理并带 locate 参数；
   - 权限复用 wiki 页面读权限（与 `GetPage` 同一守卫）。
 - 前端（P1）：
