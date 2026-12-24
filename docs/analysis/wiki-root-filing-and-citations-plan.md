@@ -170,13 +170,13 @@ RefileWikiRootPages(ctx, kbID string, tenantID uint64, req {cursor, limit, dryRu
 
 ### B4 旧页面兜底（不动正文也能给出处）
 
-- 新增只读接口/面板：`GET .../wiki/pages/*slug/sources`（或复用 GetPage 返回字段）按 `chunk_refs` 批量取 chunk 的 `SourceLocators` 与 `Quote`，返回「参考原文片段」列表：`文档标题 · 第N页 · 引用片段`，每条可点开定位；
+- 新增只读接口/面板：**实现为** `GET .../wiki/evidence/*slug`（同样放在 `/sources` 旁，避开 gin 通配冲突）按 `chunk_refs` 批量取 chunk 的 `SourceLocators` 与 `Quote`，返回「参考原文片段」列表：`文档标题 · 第N页 · 引用片段`，每条可点开定位；
 - 现有 3376 页有 `chunk_refs`，部署后立即获得页级证据列表；缺失 `chunk_refs` 的页面只显示文档级来源；
 - 不伪造逐句关联：旧页面不生成 `[第N页]`；如需逐句出处，走可选回填任务（按 chunk 重新生成，成本高，默认不做）。
 
 ### B5 观测与测试
 
-- 指标/日志：每页 `citation_count / sentence_count`、invalid 标记数、剥离降级页数、无出处文档比例；
+- 指标/日志：每页 `citation_count / sentence_count`、invalid 标记数、剥离降级页数、无出处文档比例；**已落日志**：reduce 写入 invalid 标记数（citation repair warn）、剥离降级数（`degraded: stripped N invalid page citation marker(s)`）；page_metadata 持久化 `citation_degraded / citation_invalid_removed` 供面板统计；
 - 单测：marker 解析、白名单（含多文档同页）、修复/剥离降级、sidecar 与正文对齐、retract 清理、snapshot 写列；handler 鉴权；前端 chip 渲染与旧页降级。
 
 ## 4. Track C：附带数据修复
