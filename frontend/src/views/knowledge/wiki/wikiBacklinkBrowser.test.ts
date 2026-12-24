@@ -58,6 +58,7 @@ async function fixture(t: TestContext, overrides: {
     '@/api/knowledge-base': {},
     '@/components/ChatReferenceSourceView.vue': { default: {} },
     '@/utils/sourceLocator': { parseSourceLocators: (raw: unknown) => Array.isArray(raw) ? raw : [] },
+    'vue': { ...vue, defineAsyncComponent: (loader: () => Promise<unknown>) => loader },
   }, { knowledgeBaseId: 'kb-1' })
   await flush()
   return {
