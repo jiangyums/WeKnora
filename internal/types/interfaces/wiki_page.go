@@ -58,6 +58,10 @@ type WikiPageService interface {
 		ctx context.Context, kbID string, slug string, req types.WikiPageCitationSourceRequest,
 	) (*types.WikiPageCitationSource, error)
 
+	// ListPageEvidence returns page-level source evidence from chunk_refs for
+	// legacy pages without inline citations.
+	ListPageEvidence(ctx context.Context, kbID string, slug string) (*types.WikiPageEvidenceList, error)
+
 	// RepairContentLinks rewrites dead [[slug]] references in content to their
 	// most likely live target (rewrite-only — never strips). Used by the agent
 	// write path to auto-correct LLM-mangled slugs (especially UUID-based

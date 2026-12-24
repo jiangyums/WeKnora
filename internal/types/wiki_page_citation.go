@@ -114,3 +114,21 @@ type WikiPageCitationSourceRequest struct {
 	DocID    string
 	Page     int
 }
+
+// WikiPageEvidenceItem is one referenced source chunk of a page, used to show
+// page-level evidence for legacy pages that have no inline [第N页] markers.
+type WikiPageEvidenceItem struct {
+	ChunkID  string         `json:"chunk_id"`
+	DocID    string         `json:"doc_id"`
+	Page     int            `json:"page,omitempty"`
+	Quote    string         `json:"quote,omitempty"`
+	Locators SourceLocators `json:"locators,omitempty"`
+}
+
+// WikiPageEvidenceList is the page-level evidence list response.
+type WikiPageEvidenceList struct {
+	Slug         string                 `json:"slug"`
+	HasChunkRefs bool                   `json:"has_chunk_refs"`
+	Items        []WikiPageEvidenceItem `json:"items"`
+	Total        int                    `json:"total"`
+}

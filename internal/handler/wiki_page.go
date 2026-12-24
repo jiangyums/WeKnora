@@ -587,6 +587,41 @@ func (h *WikiPageHandler) GetCitationSource(c *gin.Context) {
 	c.JSON(http.StatusOK, source)
 }
 
+// ListPageEvidence godoc
+// @Summary      List page-level source evidence
+// @Description  Returns the source chunks recorded in chunk_refs for a wiki page (document, page, quote, locators) so legacy pages without inline citations can still show clickable evidence.
+// @Tags         Wiki
+// @Produce      json
+// @Param        kb_id  path  string  true  "Knowledge base ID"
+// @Param        slug   path  string  true  "Page slug"
+// @Success      200  {object}  types.WikiPageEvidenceList
+// @Failure      400  {object}  errors.AppError
+// @Failure      404  {object}  errors.AppError
+// @Security     Bearer
+// @Router       /knowledgebase/{kb_id}/wiki/evidence/{slug} [get]
+func (h *WikiPageHandler) ListPageEvidence(c *gin.Context) {
+	kbID, _, err := h.validateWikiKB(c)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	slug := getSlugParam(c)
+	if slug == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Page slug is required"})
+		return
+	}
+	list, err := h.wikiService.ListPageEvidence(c.Request.Context(), kbID, slug)
+	if err != nil {
+		if stderrors.Is(err, repository.ErrWikiPageNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, list)
+}
+
 // UpdatePage godoc
 // @Summary      Update a wiki page
 // @Description  Partially update a wiki page by slug. Absent fields keep
