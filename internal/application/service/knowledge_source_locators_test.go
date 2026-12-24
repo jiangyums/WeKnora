@@ -102,7 +102,7 @@ func TestFillCoarseMarkerLocators(t *testing.T) {
 	// Exact locators always win; nothing is overwritten.
 	withExact := []types.ParsedChunk{{
 		Start: 20, End: 24,
-		SourceLocators: types.SourceLocator{{Type: types.SourceLocatorPDF, Page: 7}},
+		SourceLocators: types.SourceLocators{{Type: types.SourceLocatorPDF, Page: 7}},
 	}}
 	fillCoarseMarkerLocators(withExact, nil, markdown)
 	require.Len(t, withExact[0].SourceLocators, 1)
