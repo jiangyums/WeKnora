@@ -732,6 +732,7 @@ export default {
       citationsLegacyHint: '舊版建構：本頁尚無逐行出處',
       evidenceTitle: '證據列表',
       evidencePage: '第{page}頁',
+      evidencePageUnknown: '頁碼未知',
       graphEmpty: '載入圖譜中...',
       fitView: '適應螢幕',
       indexTitle: '索引',

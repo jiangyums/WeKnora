@@ -78,3 +78,44 @@ func TestBuildSourceIndexFollowsRewritesAndPlacesImages(t *testing.T) {
 
 	assert.Nil(t, buildSourceIndex("x", nil, "x", nil))
 }
+
+func TestFillCoarseMarkerLocators(t *testing.T) {
+	markdown := "<!-- Original PDF pages 1-50 -->\n\n甲\n\n<!-- Original PDF pages 51-100 -->\n\n乙"
+	ranges := coarseMarkerRanges(markdown)
+	require.Len(t, ranges, 2)
+	assert.Equal(t, 0, ranges[0].start)
+	assert.Equal(t, 1, ranges[0].first)
+	assert.Equal(t, 50, ranges[0].last)
+
+	// A chunk exact alignment could not place gets the marker page range.
+	chunks := []types.ParsedChunk{
+		{Start: 20, End: 24}, // inside part 1
+		{Start: 60, End: 61}, // inside part 2
+	}
+	fillCoarseMarkerLocators(chunks, nil, markdown)
+	require.Len(t, chunks[0].SourceLocators, 1)
+	assert.Equal(t, 1, chunks[0].SourceLocators[0].Page)
+	assert.Equal(t, "marker:pages-1-50", chunks[0].SourceLocators[0].SourceID)
+	assert.Equal(t, "coarse", chunks[0].SourceLocators[0].Mapping)
+	assert.Equal(t, 51, chunks[1].SourceLocators[0].Page)
+
+	// Exact locators always win; nothing is overwritten.
+	withExact := []types.ParsedChunk{{
+		Start: 20, End: 24,
+		SourceLocators: types.SourceLocator{{Type: types.SourceLocatorPDF, Page: 7}},
+	}}
+	fillCoarseMarkerLocators(withExact, nil, markdown)
+	require.Len(t, withExact[0].SourceLocators, 1)
+	assert.Equal(t, 7, withExact[0].SourceLocators[0].Page)
+
+	// A chunk before the first marker and markdown without markers stay empty.
+	before := []types.ParsedChunk{{Start: 0, End: 1}}
+	fillCoarseMarkerLocators(before, nil, "no markers here")
+	assert.Empty(t, before[0].SourceLocators)
+
+	// Parent chunks are filled too.
+	parents := []types.ParsedParentChunk{{Start: 60, End: 61}}
+	fillCoarseMarkerLocators(nil, parents, markdown)
+	require.Len(t, parents[0].SourceLocators, 1)
+	assert.Equal(t, 51, parents[0].SourceLocators[0].Page)
+}

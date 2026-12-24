@@ -1244,6 +1244,7 @@ export default {
       citationsLegacyHint: '旧バージョン構築：このページには行単位の出典がありません',
       evidenceTitle: '根拠一覧',
       evidencePage: '第{page}ページ',
+      evidencePageUnknown: 'ページ番号不明',
       graphEmpty: 'グラフを読み込み中...',
       fitView: '全体表示',
       indexTitle: 'インデックス',

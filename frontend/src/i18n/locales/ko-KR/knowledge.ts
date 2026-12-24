@@ -732,6 +732,7 @@ export default {
       citationsLegacyHint: '이전 버전 빌드: 이 페이지에는 줄별 출처가 없습니다',
       evidenceTitle: '근거 목록',
       evidencePage: '{page}쪽',
+      evidencePageUnknown: '페이지 번호 미상',
       graphEmpty: '그래프 로딩 중...',
       fitView: '화면에 맞춤',
       indexTitle: '인덱스',

@@ -732,6 +732,7 @@ export default {
       citationsLegacyHint: 'Старая сборка: постраничные источники для этой страницы недоступны',
       evidenceTitle: 'Список доказательств',
       evidencePage: 'Стр. {page}',
+      evidencePageUnknown: 'Страница неизвестна',
       graphEmpty: 'Загрузка графа...',
       fitView: 'По размеру экрана',
       indexTitle: 'Индекс',

@@ -8,6 +8,9 @@
           <span v-if="item.page" class="wiki-evidence-page">
             {{ $t('knowledgeEditor.wikiBrowser.evidencePage', { page: item.page }) }}
           </span>
+          <span v-else class="wiki-evidence-page wiki-evidence-page-unknown">
+            {{ $t('knowledgeEditor.wikiBrowser.evidencePageUnknown') }}
+          </span>
           <span v-if="item.quote" class="wiki-evidence-quote">{{ item.quote }}</span>
         </button>
       </li>
@@ -121,6 +124,10 @@ watch(() => [props.kbId, props.slug, props.enabled], () => void load(), { immedi
   background: var(--td-bg-color-container);
   color: var(--td-brand-color);
   font-size: var(--app-text-sm);
+}
+
+.wiki-evidence-page-unknown {
+  color: var(--td-text-color-secondary);
 }
 
 .wiki-evidence-quote {

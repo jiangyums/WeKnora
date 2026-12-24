@@ -2086,6 +2086,9 @@ func (s *knowledgeService) ProcessDocument(ctx context.Context, t *asynq.Task) e
 		}
 		logger.Infof(ctx, "Split document into %d chunks for knowledge %s", len(chunks), knowledge.ID)
 	}
+	// Exact alignment can leave gaps on scanned PDFs; the parser's own
+	// page-range markers fill those so no chunk carries zero pages.
+	fillCoarseMarkerLocators(chunks, processOpts.ParentChunks, convertResult.MarkdownContent)
 	logger.Infof(ctx, "Document chunking completed in %s (knowledge=%s input_bytes=%d chunks=%d)",
 		time.Since(chunkStarted), knowledge.ID, len(convertResult.MarkdownContent), len(chunks))
 

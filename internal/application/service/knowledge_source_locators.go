@@ -2,7 +2,10 @@ package service
 
 import (
 	"context"
+	"fmt"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -135,4 +138,78 @@ func buildSourceIndex(
 		images[f.image].SourceLocators = idx.LocatorsAt(runePos)
 	}
 	return idx
+}
+
+// markerPageRange is one parser-written page span of the Markdown: the
+// rune offset where it starts and the PDF pages it was parsed from.
+type markerPageRange struct {
+	start, first, last int
+}
+
+// markerPageRangeRe matches the page-range markers the split-PDF reader
+// writes at each part boundary.
+var markerPageRangeRe = regexp.MustCompile(`<!-- Original PDF pages (\d+)-(\d+) -->`)
+
+// coarseMarkerRanges parses those markers into rune offsets. They are the
+// parser's own record of which pages a Markdown segment came from, so a
+// chunk that exact alignment could not place still gets an honest coarse
+// locator instead of none at all.
+func coarseMarkerRanges(markdown string) []markerPageRange {
+	var ranges []markerPageRange
+	for _, match := range markerPageRangeRe.FindAllStringSubmatchIndex(markdown, -1) {
+		first, err1 := strconv.Atoi(markdown[match[2]:match[3]])
+		last, err2 := strconv.Atoi(markdown[match[4]:match[5]])
+		if err1 != nil || err2 != nil || first < 1 || last < first {
+			continue
+		}
+		ranges = append(ranges, markerPageRange{
+			start: utf8.RuneCountInString(markdown[:match[0]]),
+			first: first,
+			last:  last,
+		})
+	}
+	return ranges
+}
+
+// applyCoarseMarkerLocator gives one chunk a coarse locator from the
+// page-range marker in effect at its start, unless it already carries
+// exact locators. Exact evidence always wins; this only fills chunks that
+// would otherwise end up with zero pages.
+func applyCoarseMarkerLocator(locs *types.SourceLocators, start int, ranges []markerPageRange) {
+	if locs == nil || len(*locs) > 0 || len(ranges) == 0 {
+		return
+	}
+	var chosen *markerPageRange
+	for j := range ranges {
+		if ranges[j].start <= start {
+			chosen = &ranges[j]
+			continue
+		}
+		break
+	}
+	if chosen == nil {
+		return
+	}
+	*locs = types.SourceLocators{{
+		Type:     types.SourceLocatorPDF,
+		Page:     chosen.first,
+		SourceID: fmt.Sprintf("marker:pages-%d-%d", chosen.first, chosen.last),
+		Mapping:  "coarse",
+	}}
+}
+
+// fillCoarseMarkerLocators applies the marker fallback to every child and
+// parent chunk of one parse, so a split-PDF parse never produces a
+// page-less chunk even when exact alignment leaves whole gaps.
+func fillCoarseMarkerLocators(chunks []types.ParsedChunk, parents []types.ParsedParentChunk, markdown string) {
+	ranges := coarseMarkerRanges(markdown)
+	if len(ranges) == 0 {
+		return
+	}
+	for i := range chunks {
+		applyCoarseMarkerLocator(&chunks[i].SourceLocators, chunks[i].Start, ranges)
+	}
+	for i := range parents {
+		applyCoarseMarkerLocator(&parents[i].SourceLocators, parents[i].Start, ranges)
+	}
 }
