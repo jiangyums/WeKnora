@@ -19,13 +19,13 @@ type WikiPageCitationCandidate struct {
 // chunks that were actually given to the page editor. Index is the marker's
 // zero-based order of appearance in the page body.
 type WikiPageCitation struct {
-	Index        int                         `json:"index"`
-	Marker       string                      `json:"marker"`
-	Page         int                         `json:"page"`
-	DocID        string                      `json:"doc_id"`
-	ChunkIDs     []string                    `json:"chunk_ids"`
-	LocatorHash  string                      `json:"locator_hash,omitempty"`
-	Candidates   []WikiPageCitationCandidate `json:"candidates"`
+	Index       int                         `json:"index"`
+	Marker      string                      `json:"marker"`
+	Page        int                         `json:"page"`
+	DocID       string                      `json:"doc_id"`
+	ChunkIDs    []string                    `json:"chunk_ids"`
+	LocatorHash string                      `json:"locator_hash,omitempty"`
+	Candidates  []WikiPageCitationCandidate `json:"candidates"`
 }
 
 // WikiPageCitations is the JSON sidecar stored in wiki_pages.citations.

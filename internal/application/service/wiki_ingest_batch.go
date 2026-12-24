@@ -2986,8 +2986,14 @@ func (s *wikiIngestService) reduceSlugUpdatesOnce(
 					"wiki ingest: page %s degraded: stripped %d invalid page citation marker(s) (%v)",
 					slug, citationRemoved, stillInvalid)
 			}
+			docOrder := make([]string, 0, len(page.SourceRefs))
+			for _, ref := range page.SourceRefs {
+				if id := types.WikiSourceKnowledgeID(ref); id != "" {
+					docOrder = append(docOrder, id)
+				}
+			}
 			page.Content = newBody
-			page.Citations = buildPageCitations(newBody, pageEvidence, page.SourceRefs)
+			page.Citations = buildPageCitations(newBody, pageEvidence, docOrder)
 			if citationRemoved > 0 {
 				applyWikiCitationDegradation(page, citationRemoved)
 			} else {
