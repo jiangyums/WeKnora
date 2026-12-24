@@ -185,7 +185,8 @@ RefileWikiRootPages(ctx, kbID string, tenantID uint64, req {cursor, limit, dryRu
 |---|---|---|---|
 | 泄漏思考过程页面 | 13 | 优先用新增的单页重建维护能力（按 `chunk_refs` 重跑 reduce）重写；或在 P1 前用编辑接口人工重写 3–5 个高频页（王震、彭德怀等） | 重建需注意冻结计划中这些页的 contributions；先备份 content 到 revisions |
 | 畸形 slug | 4 | 规范化为 `concept/<slugify>`，同步改 `[[old|...]]` 正文引用、`source_refs` 不变，最后调用现有 `/wiki/rebuild-links` 重建 in/out links | 旧 slug 引用若在 summary/index 中需一并替换 |
-| slug/wiki_path 不一致 | 372 | 实查不是缓存过期：`wiki_path/depth/category_path` 与 `page_type`+文件夹链自洽，问题是 **slug 前缀 ≠ page_type**（351 `concept/`→entity、12 `event/`→concept、6 `event/`→entity、3 `entity/`→concept）。决定：351 页改 `page_type` 对齐 slug，21 页改 slug 前缀（`event/`→当前类型，3 `entity/`→`concept/`）并替换引用+rebuild-links | 先备份行；改名流程同畸形 slug；生成侧已在 `stabilizeExtractedIdentities`/`remapSlugUpdatesByIdentity` 纠正新条目前缀 |
+| slug/wiki_path 不一致 | 372 | 实查不是缓存过期：`wiki_path/depth/category_path` 与 `page_type`+文件夹链自洽，问题是 **slug 前缀 ≠ page_type**（351 `concept/`→entity、12 `event/`→concept、6 `event/`→entity、3 `entity/`→concept）。已执行：351 页改 `page_type` 对齐 slug，21 页改 slug 前缀（`event/`→当前类型，3 `entity/`→`concept/`）并替换引用+rebuild-links；生成侧 `stabilizeExtractedIdentities`/`remapSlugUpdatesByIdentity` 纠正新条目前缀 | 已备份行；改名流程同畸形 slug |
+| slug 字符集异常（空格/ü/é/撇号） | 66 | 已统一规范化为 `[a-z0-9/-]`：空格/下划线/撇号→`-`，`ü→v`、`é→e`、`í→i`、`á→a`（`concept/fünu-koushou-shi` 笔误按 `funv` 处理）；替换 ？页引用、SQL 改 slug+revisions、rebuild-links；生成侧 `normalizeWikiSlugCharset` 规范化新抽取 slug | 已备份到 `/tmp/slug_charset_backup.json`；验收 0 残留 |
 | 根目录页面 | 1004 | Track A2 回填 | 先 dry-run |
 
 ## 5. 分期与工作量（粗估）
