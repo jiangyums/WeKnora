@@ -82,7 +82,7 @@ RefileWikiRootPages(ctx, kbID string, tenantID uint64, req {cursor, limit, dryRu
 
 - 选取：`wiki_pages WHERE knowledge_base_id=$kb AND deleted_at IS NULL AND (folder_id IS NULL OR folder_id='') AND page_type IN ('entity','concept')`（默认排除 `summary/index`；`last_edit_source` 非 pipeline/空 的页面默认跳过，`force=true` 可包含）；按 slug 排序游标分页（`slug > cursor`）。
 - 构造 taxonomy items：`title` + `about`（优先 `summary`，否则正文前 120 字符去 markdown）。
-- 复用 `planBatchTaxonomy`（chunk 60，`WEKNORA_WIKI_TAXONOMY_PARALLEL` 现有并行度）；checkpoint 用合成 knowledge_id `refile:<kbID>`，stage 复用 `types.WikiStageTaxonomyPlan`，每 chunk 落盘、可断点续跑；结束时清理该合成 checkpoint 行。
+- 复用 `planBatchTaxonomy`（chunk 60，`WEKNORA_WIKI_TAXONOMY_PARALLEL` 现有并行度）；**实现简化**：不写合成 checkpoint（`cp=nil`），断点续跑由调用方持有 HTTP `cursor` 分页完成（`next_cursor` 只在 `complete=true` 时推进）；完整计划时每页规划后再 `resolvePlannedFolders`/`MovePage`。
 - `resolvePlannedFolders` 生成/复用文件夹；`MovePage`（`wiki_page.go`，仅 `UpdateMeta`，重算 `category_path/wiki_path/depth`，**不改正文、不 bump version**）。
 - `dryRun=true`：只返回 `[{slug,title,path,folder_id}]` 与统计，不写 DB；同时输出未分配/显式空路径列表。
 - 幂等：已归位页面不再选中；重复调用无副作用。
@@ -149,14 +149,14 @@ RefileWikiRootPages(ctx, kbID string, tenantID uint64, req {cursor, limit, dryRu
    - **事实句缺失抽样**（可选、先只观测）：按句切分，统计含数字/年份/人名/地名的句子无标记比例，记录指标，不阻断（P2 再决定是否 strict）。
 2. **处置策略**（避免把整篇文档烧成 failed）：
    - 有 invalid 页码：先做 1 次定向修复调用（只要求改正列出的 invalid 标记），成本可控；
-   - 仍 invalid：**剥离 invalid 标记**并写 `citations.degraded=true`、`invalid_removed=N`，页面照常写入——显式降级而非静默；
+   - 仍 invalid：**剥离 invalid 标记**并在 `wiki_pages.page_metadata` 写 `citation_degraded=true`、`citation_invalid_removed=N`（后续干净写入会清除这两个键），页面照常写入——显式降级而非静默；
    - 无任何标记：页面照常写入，sidecar 为空，指标记录（不阻断 P0；如产品要求强制，可加 `WEKNORA_WIKI_CITATION_STRICT` 开关，默认 off）。
    - 说明：原方案文档写「越界拒写」，但结合现有页预算耗尽会连坐整篇 failed 的机制，建议改为「修复一次 + 显式降级」，以免单页校验把长文档拖入终态失败。
 3. **sidecar 构建**：
    - 逐标记匹配 `candidates`（同一页码可能来自多文档/多 chunk）→ 生成条目，`index` 为出现序号；
    - 与正文一起通过 progress commit 写入 `wiki_pages.citations`；
    - retract：正文重写时若仍残留被撤文档页标记，按 invalid 剥离，sidecar 同步过滤。
-4. **思考过程防泄漏**（顺带）：在 reduce 输出解析处增加校验——content 以 `Let me analyze` / 含 `<think`、`Thinking Process` 等开头/片段时视为解析失败重试或剥离，避免再次产生 0.3 中的坏页。
+4. **思考过程防泄漏**（顺带）：`validateWikiRewrite`（reduce 输出）与 `validateSummaryLLMResult`（summary 输出）检测 `Let me analyze` / `Let me carefully` / `Let me process` / `<think` / `</think` / `Thinking Process`，命中即视为解析/质量失败重试，避免再次产生 0.3 中的坏页；prompt 系统规则也追加同款约束。
 
 ### B3 链接目标（点开原文）
 
