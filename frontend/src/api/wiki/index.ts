@@ -26,6 +26,8 @@ export interface WikiPage {
   depth?: number;
   sort_order?: number;
   source_refs: string[];
+  // Per-marker sidecar for inline [第N页] citations (newer pipeline builds).
+  citations?: WikiCitationEntry[];
   contribution_version?: number;
   contributions?: { knowledge_id: string; title?: string; content: string }[];
   in_links: string[];
@@ -185,6 +187,30 @@ export function createWikiPage(kbId: string, data: Partial<WikiPage>) {
 
 export function getWikiPage(kbId: string, slug: string) {
   return get(`/api/v1/knowledgebase/${kbId}/wiki/pages/${encodeSlugPath(slug)}`);
+}
+
+export interface WikiCitationEntry {
+  index: number;
+  marker: string;
+  page: number;
+  doc_id: string;
+  chunk_ids: string[];
+  locator_hash?: string;
+  candidates?: { doc_id: string; page: number; chunk_ids: string[] }[];
+}
+
+// getWikiCitationSource resolves one inline [第N页] chip on a page to its
+// source document, page, chunks and locator evidence.
+export function getWikiCitationSource(
+  kbId: string,
+  slug: string,
+  params: { index?: number; doc_id?: string; page?: number },
+) {
+  const query = new URLSearchParams();
+  if (params.index !== undefined) query.set('index', String(params.index));
+  if (params.doc_id) query.set('doc_id', params.doc_id);
+  if (params.page !== undefined) query.set('page', String(params.page));
+  return get(`/api/v1/knowledgebase/${kbId}/wiki/sources/${encodeSlugPath(slug)}?${query.toString()}`);
 }
 
 // WikiPageUpdatePayload is a partial update: absent fields keep their stored

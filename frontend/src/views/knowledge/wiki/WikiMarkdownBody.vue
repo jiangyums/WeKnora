@@ -16,6 +16,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   navigate: [slug: string]
   'preview-image': [url: string]
+  citation: [payload: { index: number; page: number }]
 }>()
 
 const body = ref<HTMLElement | null>(null)
@@ -32,7 +33,21 @@ watch([body, () => props.html, () => props.knowledgeBaseId], async ([root, , kbI
 }, { flush: 'post' })
 
 function handleClick(event: MouseEvent) {
-  const target = event.target as HTMLElement
+  const rawTarget = event.target as HTMLElement | null
+  if (!rawTarget) return
+  const chip = rawTarget.closest?.('.wiki-citation-chip') as HTMLElement | null
+  if (chip) {
+    event.preventDefault()
+    const rawIndex = chip.getAttribute('data-citation-index')
+    const rawPage = chip.getAttribute('data-citation-page')
+    const index = rawIndex === null ? NaN : parseInt(rawIndex, 10)
+    const page = rawPage === null ? NaN : parseInt(rawPage, 10)
+    if (Number.isFinite(index) && index >= 0) {
+      emit('citation', { index, page: Number.isFinite(page) ? page : 0 })
+    }
+    return
+  }
+  const target = rawTarget as HTMLElement
   if (target.classList.contains('wiki-content-link')) {
     event.preventDefault()
     const slug = target.getAttribute('data-slug')
@@ -178,6 +193,26 @@ function handleClick(event: MouseEvent) {
     &:hover {
       border-bottom-style: solid;
       text-decoration: none !important;
+    }
+  }
+
+  :deep(a.wiki-citation-chip) {
+    display: inline-block;
+    margin-left: 2px;
+    padding: 0 6px;
+    border: 1px solid var(--td-component-border);
+    border-radius: 10px;
+    background: var(--td-bg-color-secondarycontainer);
+    color: var(--td-brand-color);
+    font-size: var(--app-text-sm);
+    line-height: 1.5;
+    text-decoration: none;
+    cursor: pointer;
+    vertical-align: baseline;
+
+    &:hover {
+      border-color: var(--td-brand-color);
+      background: var(--td-brand-color-light);
     }
   }
 

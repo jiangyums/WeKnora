@@ -40,6 +40,7 @@ async function fixture(t: TestContext, overrides: {
     listWikiFolders: async () => ({ folders: [] }),
     getWikiIndex: async () => ({ groups: [] }),
     getWikiStats: async () => ({}),
+    getWikiCitationSource: async () => ({ data: {} }),
     ...overrides,
   }
   t.mock.method(console, 'error', (...args: unknown[]) => errors.push(args))
@@ -50,11 +51,13 @@ async function fixture(t: TestContext, overrides: {
     '@/stores/assistant': { useAssistantStore: () => ({ visible: false }) },
     '@/composables/useAssistantPageContext': { useAssistantPageContext() {} },
     '@/api/wiki': api,
-    'tdesign-vue-next': { MessagePlugin: { success() {}, error() {} } },
+    'tdesign-vue-next': { MessagePlugin: { success() {}, error() {}, warning() {} } },
     // Exercise the real renderer up to the separately tested sanitization boundary.
     '@/utils/security': { sanitizeMarkdownHTML: (html: string) => html },
     '@/utils/markedLiteralTilde': literalTilde,
     '@/api/knowledge-base': {},
+    '@/components/ChatReferenceSourceView.vue': { default: {} },
+    '@/utils/sourceLocator': { parseSourceLocators: (raw: unknown) => Array.isArray(raw) ? raw : [] },
   }, { knowledgeBaseId: 'kb-1' })
   await flush()
   return {

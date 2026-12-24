@@ -89,6 +89,10 @@ import {
 const props = defineProps<{
   target: ReferenceSourceTarget
   active: boolean
+  // When true the caller already resolved the citation target (e.g. a wiki
+  // page citation) and supplied locators/content; skip the chunk lookup and
+  // do not override the supplied locators from the chunk on the server.
+  resolved?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -221,6 +225,8 @@ async function loadChunk(version: number) {
   chunkType.value = props.target.chunkType || ''
   // Document-only cards have no passage to look up or highlight.
   if (!props.target.chunkId) return
+  // Callers that already resolved the citation supply authoritative locators.
+  if (props.resolved) return
 
   let loadedCurrent = false
   // Old conversations and agent tool results carry no locators; the chunk

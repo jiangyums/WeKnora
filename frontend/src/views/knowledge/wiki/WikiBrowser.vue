@@ -215,7 +215,10 @@
 
               <!-- Content -->
               <WikiMarkdownBody v-if="!editingPage" :html="renderedContent" :knowledge-base-id="knowledgeBaseId"
-                @navigate="navigateToSlug" @preview-image="openImagePreview" />
+                @navigate="navigateToSlug" @preview-image="openImagePreview" @citation="openWikiCitation" />
+              <div v-if="!editingPage && citationHint" class="wiki-citation-hint">
+                {{ citationHint }}
+              </div>
 
               <!-- Inline markdown editor (canEdit only). Saves are guarded by
                    the page version captured at edit start; the backend answers
@@ -367,6 +370,14 @@
       :slug="selectedPage?.slug || ''" :current-page="selectedPage" :can-edit="props.canEdit"
       @reverted="onPageReverted" />
 
+    <!-- Inline citation source drawer -->
+    <t-drawer :visible="citationSourceVisible" :header="$t('knowledgeEditor.wikiBrowser.citationSourceTitle')"
+      :footer="false" size="min(960px, 100vw)" @close="closeCitationSource">
+      <ChatReferenceSourceView v-if="citationSourceTarget" :key="citationSourceKey"
+        :target="citationSourceTarget" :active="citationSourceVisible" resolved
+        @unavailable="onCitationSourceUnavailable" />
+    </t-drawer>
+
     <!-- Create page dialog -->
     <t-dialog v-model:visible="showCreatePageDialog" :header="$t('knowledgeEditor.wikiBrowser.newPageTitle')"
       :confirm-btn="{ content: $t('common.confirm'), loading: creatingPage }" :cancel-btn="$t('common.cancel')"
@@ -405,7 +416,7 @@
 
 <script setup lang="ts">
 import { useAssistantDataChange } from '@/utils/assistantDataChange'
-import { ref, computed, reactive, onMounted, onUnmounted, watch, nextTick } from 'vue'
+import { ref, computed, reactive, onMounted, onUnmounted, watch, nextTick, defineAsyncComponent } from 'vue'
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { marked, Renderer, type Tokens } from 'marked'
@@ -424,6 +435,10 @@ import { resolveWikiBacklinkTitle } from './wikiBacklinkTitles'
 import { createWikiMarkdownRenderer } from './wikiMermaid'
 import WikiGraphView from './WikiGraphView.vue'
 import { formatDate, getPageIcon, wikiPageTypeLabel } from './wikiPageTypes'
+import { hasAlignedCitations, linkCitationMarkers, countCitationMarkers } from './wikiCitations'
+import { parseSourceLocators } from '@/utils/sourceLocator'
+import type { ReferenceSourceTarget } from '@/utils/referenceSources'
+import type { WikiCitationEntry } from '@/api/wiki'
 import { getKnowledgeDetails } from '@/api/knowledge-base'
 import { useAssistantStore } from '@/stores/assistant'
 import AssistantButton from '@/components/assistant/AssistantButton.vue'
@@ -434,6 +449,7 @@ import {
   updateWikiPage,
   deleteWikiPage,
   getWikiPage,
+  getWikiCitationSource,
   getWikiIndex,
   getWikiStats,
   listWikiIssues,
@@ -643,6 +659,53 @@ watch(
   { immediate: true },
 )
 
+const ChatReferenceSourceView = defineAsyncComponent(() => import('@/components/ChatReferenceSourceView.vue'))
+
+// Inline citation chip state. The clicked chip is resolved against the
+// backend /wiki/sources endpoint so the drawer opens the cited source page.
+const citationSourceVisible = ref(false)
+const citationSourceTarget = ref<ReferenceSourceTarget | null>(null)
+const citationSourceKey = ref(0)
+let citationRequestSeq = 0
+
+function closeCitationSource() {
+  citationSourceVisible.value = false
+  citationSourceTarget.value = null
+}
+
+function onCitationSourceUnavailable() {
+  closeCitationSource()
+  MessagePlugin.warning(t('knowledgeEditor.wikiBrowser.citationSourceMissing'))
+}
+
+async function openWikiCitation(payload: { index: number; page: number }) {
+  const page = selectedPage.value
+  if (!page) return
+  const seq = ++citationRequestSeq
+  try {
+    const res: any = await getWikiCitationSource(props.knowledgeBaseId, page.slug, { index: payload.index })
+    if (seq !== citationRequestSeq) return
+    const source = res?.data ?? res
+    if (!source?.doc_id) throw new Error('missing citation source')
+    const docTitle = sourceRefTitleCache[source.doc_id] || parsedSourceRefs.value.find(ref => ref.id === source.doc_id)?.title || ''
+    citationSourceTarget.value = {
+      knowledgeId: source.doc_id,
+      knowledgeBaseId: props.knowledgeBaseId,
+      title: docTitle,
+      fileName: docTitle,
+      chunkId: source.chunk_ids?.[0] || undefined,
+      chunkType: 'text',
+      content: source.quote || '',
+      locators: parseSourceLocators(source.locators),
+    }
+    citationSourceKey.value++
+    citationSourceVisible.value = true
+  } catch (e) {
+    if (seq !== citationRequestSeq) return
+    MessagePlugin.warning(t('knowledgeEditor.wikiBrowser.citationSourceMissing'))
+  }
+}
+
 const imagePreviewVisible = ref(false)
 const imagePreviewUrl = ref('')
 
@@ -664,10 +727,33 @@ function renderMarkdown(content: string): string {
     const display = pipeIdx > 0 ? inner.substring(pipeIdx + 1).trim() : slugDisplayName(slug)
     return `<a href="#" class="wiki-content-link" data-slug="${slug}">${display}</a>`
   })
+  // Render inline [第N页] page markers as citation chips (code blocks are
+  // left untouched by the helper).
+  preprocessed = linkCitationMarkers(preprocessed)
 
   const html = marked.parse(preprocessed, { breaks: true, async: false, renderer: wikiRenderer }) as string
   return sanitizeMarkdownHTML(html)
 }
+
+// Shown under the reader body when the page has no usable inline citations:
+// either an explicit degrade marker from the pipeline or a legacy page that
+// was built before the citation protocol existed.
+const citationHint = computed(() => {
+  const page = selectedPage.value
+  if (!page || editingPage.value) return ''
+  const citations = page.citations as WikiCitationEntry[] | undefined
+  if (hasAlignedCitations(page.content || '', citations)) return ''
+  const meta = page.page_metadata || {}
+  if (meta.citation_degraded) {
+    return t('knowledgeEditor.wikiBrowser.citationSourceDegraded')
+  }
+  if (page.page_type === 'entity' || page.page_type === 'concept') {
+    return countCitationMarkers(page.content || '') > 0 || (page.source_refs?.length || 0) > 0
+      ? t('knowledgeEditor.wikiBrowser.citationsLegacyHint')
+      : ''
+  }
+  return ''
+})
 
 const getTypeLabel = (type: string) => wikiPageTypeLabel(type, t)
 
@@ -1727,6 +1813,15 @@ onUnmounted(() => {
     border-bottom-style: solid;
     text-decoration: none !important;
   }
+}
+
+.wiki-citation-hint {
+  margin: 12px 0 0;
+  padding: 8px 12px;
+  border-radius: var(--app-radius-sm);
+  background: var(--td-bg-color-secondarycontainer);
+  color: var(--td-text-color-placeholder);
+  font-size: var(--app-text-sm);
 }
 
 // ── Index overview (system view) ──
