@@ -170,6 +170,24 @@ nginx -t && systemctl reload nginx
 
 注意：部署侧 `/var/www/weknora-ui/config.js` 的值和仓库默认不同（`MAX_FILE_SIZE_MB=500`、`MAX_SKILL_BUNDLE_SIZE_MB=500`），历史里是手工调过的；直接整体覆盖 dist 会把它冲回默认值，所以要先备份再还原。
 
+### 3.5 原生栈启停脚本（模型切换 + 全组件）
+
+`scripts/ops/weknora-ctl.sh`（222 原生部署专用；模型路径按本机调整）：
+
+```bash
+weknora-ctl.sh up [core|chat|parse|all]   # 停大模型 → 起 IQ3(small,128k,--reasoning off) → 必需组件；场景附加
+weknora-ctl.sh down                       # 停 weknora-app/nginx/全部容器 → 退 IQ3 → 恢复大模型(qwen4.service)
+weknora-ctl.sh big                        # 手动恢复大模型（snapshot 快照参数优先）
+weknora-ctl.sh llama                      # 只重启小模型（服务/容器不动）
+weknora-ctl.sh graph on|off               # 切 app.env 的 NEO4J_ENABLE 并重启 app
+weknora-ctl.sh status | snapshot
+```
+
+- **up**：`llama_stop_all`（停 qwen4 + pkill llama-server）→ 起 IQ3（`-c 131072`、`--alias small`、`--reasoning off` + cvec nht、spec-draft n-max 2）→ postgres/redis → neo4j（`NEO4J_ENABLE=true` 时，app 引导硬依赖）→ `systemctl start weknora-app`（等 `/health`）→ nginx；`chat` 加 TEI embedding/rerank，`parse` 加 docreader，`all` 两者都加。
+- **down**：停 weknora-app → nginx → docreader/TEI/neo4j/postgres/redis → 退 llama → `systemctl start qwen4.service` 恢复大模型。
+- 带实时进度（step/spin/✅）；模型就绪判定 = `:8080/v1/models` 出现 `small`（up）或大模型 health（down）。
+- 旧 compose 栈版脚本在 222 上留档 `/root/weknora-ctl.sh.compose.bak`（原生栈上线前版本）。
+
 ---
 
 ## 4. 数据库与迁移
