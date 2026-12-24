@@ -76,7 +76,7 @@ func (m *wikiPageRetryModel) Chat(
 	case "wiki_chunk_citation":
 		content = `{"citations":{},"new_slugs":[]}`
 	case "wiki_taxonomy_plan":
-		content = `{"assignments":[]}`
+		content = `{"assignments":[{"slug":"entity/alpha","path":["人物"]},{"slug":"entity/beta","path":["人物"]}]}`
 	case "wiki_deduplication":
 		content = `{"decisions":[]}`
 	case "wiki_index_intro":

@@ -142,7 +142,9 @@ func (c *taxonomyTimeoutCaptureChat) Chat(
 ) (*types.ChatResponse, error) {
 	c.timeout = modelPoolAttemptTimeoutFrom(ctx)
 	c.calls++
-	return &types.ChatResponse{Content: `{"assignments":[]}`}, nil
+	return &types.ChatResponse{
+		Content: `{"assignments":[{"slug":"entity/e-0","path":["人物"]}]}`,
+	}, nil
 }
 
 func (c *taxonomyTimeoutCaptureChat) ChatStream(

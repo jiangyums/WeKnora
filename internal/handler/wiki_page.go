@@ -22,6 +22,7 @@ import (
 // WikiPageHandler handles HTTP requests for wiki page operations
 type WikiPageHandler struct {
 	recoveryService *service.WikiRecoveryService
+	rootRefiler     *service.WikiRootRefiler
 	wikiService     interfaces.WikiPageService
 	kbService       interfaces.KnowledgeBaseService
 	lintService     *service.WikiLintService
@@ -37,6 +38,7 @@ func NewWikiPageHandler(
 	auditService interfaces.AuditLogService,
 	memoryService interfaces.MemoryService,
 	recoveryService *service.WikiRecoveryService,
+	rootRefiler *service.WikiRootRefiler,
 ) *WikiPageHandler {
 	return &WikiPageHandler{
 		wikiService:     wikiService,
@@ -45,6 +47,7 @@ func NewWikiPageHandler(
 		auditService:    auditService,
 		memoryService:   memoryService,
 		recoveryService: recoveryService,
+		rootRefiler:     rootRefiler,
 	}
 }
 
@@ -337,6 +340,43 @@ func (h *WikiPageHandler) MovePage(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, page)
+}
+
+// RefileRootPages re-files one page of root-level entity/concept pages.
+// @Summary      Re-file wiki pages left at the root directory
+// @Description  Re-plans directory paths for one page of root-level entity/concept pages and moves them into folders. Supports an explicit dry run; page content and revisions are not changed.
+// @Tags         Wiki
+// @Accept       json
+// @Produce      json
+// @Param        kb_id   path  string                          true  "Knowledge base ID"
+// @Param        request body  service.WikiRootRefileRequest   false "Backfill options"
+// @Success      200     {object}  service.WikiRootRefileResult
+// @Failure      400     {object}  errors.AppError
+// @Security     Bearer
+// @Router       /knowledgebase/{kb_id}/wiki/refile-root [post]
+func (h *WikiPageHandler) RefileRootPages(c *gin.Context) {
+	kbID, tenantID, err := h.validateWikiKB(c)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	var req service.WikiRootRefileRequest
+	if c.Request.ContentLength != 0 {
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request body: " + err.Error()})
+			return
+		}
+	}
+	if h.rootRefiler == nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Wiki root refiler is not available"})
+		return
+	}
+	result, err := h.rootRefiler.RefileRootPages(c.Request.Context(), tenantID, kbID, req)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, result)
 }
 
 // writeWikiFolderError maps folder/page service errors to HTTP status codes.

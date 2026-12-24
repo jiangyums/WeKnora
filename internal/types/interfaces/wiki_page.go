@@ -364,6 +364,12 @@ type WikiPageRepository interface {
 	// the KB without loading every page at once.
 	ListPagesCursor(ctx context.Context, kbID string, cursor string, limit int) ([]*types.WikiPage, string, error)
 
+	// ListRootPagesForRefile returns up to `limit` live entity/concept pages
+	// still sitting at the wiki root (empty folder_id), ordered by slug after
+	// afterSlug. Used by the root-filing backfill to re-plan folders for old
+	// pages left unfiled; page content is not loaded by the planner.
+	ListRootPagesForRefile(ctx context.Context, kbID, afterSlug string, limit int) ([]*types.WikiPage, error)
+
 	// ListByTypeRecent returns the most-recently-updated pages of the
 	// given type, projected to slug/title/summary, capped at `limit`.
 	// Used by rebuildIndexPage's first-time generation path so the

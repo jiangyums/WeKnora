@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -49,8 +50,15 @@ type wikiTaxonomyItem struct {
 // on a single coherent tree that reuses existing folders. This replaces per-page,
 // parallel CATEGORY invention — which couldn't converge, worst of all on the
 // founding batch when the KB has no folders to anchor on. The returned map is
-// keyed by slug; an entry may be an empty slice when the item is unclassifiable.
+// keyed by slug; an entry may be an empty slice when the item is unclassifiable,
+// which resolvePlannedFolders files under the explicit unfiled folder.
 // Reduce applies these only to pages that don't already have a category.
+//
+// A chunk is only accepted (planned and cached) when its reply names EVERY slug
+// in that chunk. A reply that silently drops slugs is retried once with the
+// missing slugs called out; if they are still missing the chunk stays unplanned
+// so a later delivery re-runs it instead of freezing the gaps forever (the root
+// of root-directory residue).
 //
 // The base tree is frozen before the first chunk, so a chunk's prompt (and its
 // content-addressed key) never depends on a sibling's output. That keeps a
@@ -139,16 +147,27 @@ func (s *wikiIngestService) planBatchTaxonomy(
 
 			if cached, ok := cp.Get(types.WikiStageTaxonomyPlan, hash); ok {
 				if assignments := parseTaxonomyAssignments(string(cached)); assignments != nil {
-					plans[slot] = taxChunkPlan{assignments: assignments, planned: true}
-					logger.Infof(ectx, "wiki ingest: taxonomy plan chunk %d/%d (%d items) reused from checkpoint",
-						chunkIdx, chunks, len(chunk))
-					return nil
+					missing, unknown := validateTaxonomyAssignments(chunk, assignments)
+					if len(unknown) > 0 {
+						logger.Warnf(ectx, "wiki ingest: taxonomy plan chunk %d/%d cached reply carries %d unknown slug(s); dropped",
+							chunkIdx, chunks, len(unknown))
+					}
+					assignments = filterTaxonomyAssignmentsToChunk(chunk, assignments)
+					if len(missing) == 0 {
+						plans[slot] = taxChunkPlan{assignments: assignments, planned: true}
+						logger.Infof(ectx, "wiki ingest: taxonomy plan chunk %d/%d (%d items) reused from checkpoint",
+							chunkIdx, chunks, len(chunk))
+						return nil
+					}
+					logger.Warnf(ectx, "wiki ingest: taxonomy plan chunk %d/%d cached reply coverage missing=%d; replanning",
+						chunkIdx, chunks, len(missing))
+				} else {
+					// A row cached before the planner validated its output may hold a
+					// malformed reply. Re-plan it; the next parseable Save overwrites
+					// the row instead of freezing the bad one forever.
+					logger.Warnf(ectx, "wiki ingest: taxonomy plan chunk %d/%d checkpoint is not parseable; replanning",
+						chunkIdx, chunks)
 				}
-				// A row cached before the planner validated its output may hold a
-				// malformed reply. Re-plan it; the next parseable Save overwrites
-				// the row instead of freezing the bad one forever.
-				logger.Warnf(ectx, "wiki ingest: taxonomy plan chunk %d/%d checkpoint is not parseable; replanning",
-					chunkIdx, chunks)
 			}
 
 			chunkCtx, stopChunk := wikiChildContext(ectx, wikiTaxonomyChunkTimeout)
@@ -168,7 +187,46 @@ func (s *wikiIngestService) planBatchTaxonomy(
 					chunkIdx, chunks)
 				return nil
 			}
-			cp.Save(types.WikiStageTaxonomyPlan, hash, []byte(raw))
+			missing, unknown := validateTaxonomyAssignments(chunk, assignments)
+			if len(unknown) > 0 {
+				logger.Warnf(ectx, "wiki ingest: taxonomy plan chunk %d/%d ignored %d unknown slug(s)",
+					chunkIdx, chunks, len(unknown))
+			}
+			assignments = filterTaxonomyAssignmentsToChunk(chunk, assignments)
+			if len(missing) > 0 {
+				logger.Warnf(ectx, "wiki ingest: taxonomy plan chunk %d/%d coverage missing=%d; retrying once",
+					chunkIdx, chunks, len(missing))
+				retryParams := make(map[string]string, len(params))
+				for k, v := range params {
+					retryParams[k] = v
+				}
+				retryParams["Items"] = itemsBlock.String() +
+					"\nThe previous answer omitted these slugs. Every slug below MUST appear exactly once in the output (use an empty path [] only if it truly belongs to no durable subject): " +
+					strings.Join(missing, ", ")
+				retryCtx, stopRetry := wikiChildContext(ectx, wikiTaxonomyChunkTimeout)
+				retryCtx = withModelPoolAttemptTimeout(retryCtx, wikiTaxonomySlotAttemptTimeout)
+				retryRaw, retryErr := s.generateWithTemplate(retryCtx, chatModel, agent.WikiTaxonomyPlanPrompt, retryParams)
+				stopRetry()
+				if retryErr != nil {
+					logger.Warnf(ectx, "wiki ingest: taxonomy plan chunk %d/%d retry failed: %v",
+						chunkIdx, chunks, retryErr)
+				} else if retried := parseTaxonomyAssignments(retryRaw); retried != nil {
+					for slug, path := range filterTaxonomyAssignmentsToChunk(chunk, retried) {
+						existing, ok := assignments[slug]
+						if !ok || (len(existing) == 0 && len(path) > 0) {
+							assignments[slug] = path
+						}
+					}
+				}
+				if stillMissing, _ := validateTaxonomyAssignments(chunk, assignments); len(stillMissing) > 0 {
+					// Never cache or count an incomplete chunk: leaving it
+					// unplanned lets a later delivery redo it.
+					logger.Warnf(ectx, "wiki ingest: taxonomy plan chunk %d/%d coverage missing=%d after retry; not cached",
+						chunkIdx, chunks, len(stillMissing))
+					return nil
+				}
+			}
+			cp.Save(types.WikiStageTaxonomyPlan, hash, encodeTaxonomyAssignments(chunk, assignments))
 			// 落盘放在每个 chunk 之后：并行规划期间硬中断（重启/OOM/被杀）时，
 			// 已经规划好的 chunk 不该因为还在内存缓冲而全部丢失。
 			cp.Flush()
@@ -277,24 +335,43 @@ func canonicalizeTaxonomyTopLevels(result map[string][]string, existing [][]stri
 	return result
 }
 
+// wikiUnfiledFolderEnv names the explicit fallback folder for entity/concept
+// pages the planner left without a path (either an explicit empty path or a
+// slug never assigned one). Root is reserved for system pages (index/summary),
+// so an unclassifiable page lands in a visible folder instead of disappearing
+// from the directory tree.
+const wikiUnfiledFolderEnv = "WEKNORA_WIKI_UNFILED_FOLDER"
+
+func wikiUnfiledFolderName() string {
+	if name := strings.TrimSpace(os.Getenv(wikiUnfiledFolderEnv)); name != "" {
+		return name
+	}
+	return "待分类"
+}
+
 // resolvePlannedFolders reifies the planner's per-slug paths into real
 // wiki_folders rows and returns a slug -> folder id map. Folder creation is
 // done here, sequentially and before the parallel reduce phase, so reduce only
 // assigns pre-resolved ids and never races two goroutines into creating the
-// same folder. Distinct paths are resolved once and cached. Blank paths (and
-// any resolution failure) map to the root and are simply omitted.
+// same folder. Distinct paths are resolved once and cached. An explicit empty
+// path (or blank labels) resolves to the configured unfiled folder so no
+// planned entity/concept page stays at the root; a resolution failure is
+// omitted (the page keeps its current placement).
 func (s *wikiIngestService) resolvePlannedFolders(
 	ctx context.Context, kb *types.KnowledgeBase, planned map[string][]string,
 ) map[string]string {
 	if kb == nil || len(planned) == 0 || s.wikiService == nil {
 		return nil
 	}
+	unfiled := []string{wikiUnfiledFolderName()}
 	pathCache := make(map[string]string) // "a/b" -> folder id
 	out := make(map[string]string, len(planned))
+	unfiledSlugs := 0
 	for slug, path := range planned {
 		clean := types.CleanWikiCategoryPath(path)
 		if len(clean) == 0 {
-			continue
+			clean = unfiled
+			unfiledSlugs++
 		}
 		key := strings.Join(clean, "/")
 		fid, ok := pathCache[key]
@@ -311,6 +388,9 @@ func (s *wikiIngestService) resolvePlannedFolders(
 		if fid != "" {
 			out[slug] = fid
 		}
+	}
+	if unfiledSlugs > 0 {
+		logger.Infof(ctx, "wiki ingest: taxonomy unfiled fallback folder %q used for %d slug(s)", unfiled[0], unfiledSlugs)
 	}
 	return out
 }
@@ -503,4 +583,83 @@ func parseTaxonomyAssignments(raw string) map[string][]string {
 		out[slug] = a.Path
 	}
 	return out
+}
+
+// filterTaxonomyAssignmentsToChunk keeps only the slugs that actually belong
+// to this chunk (a model may echo a stale or invented slug) and drops them from
+// the output otherwise. A present slug with a nil/empty path is preserved so
+// callers can tell "answered as unclassifiable" apart from "omitted".
+func filterTaxonomyAssignmentsToChunk(
+	chunk []wikiTaxonomyItem, assignments map[string][]string,
+) map[string][]string {
+	if len(assignments) == 0 {
+		return assignments
+	}
+	allowed := make(map[string]struct{}, len(chunk))
+	for _, it := range chunk {
+		allowed[it.slug] = struct{}{}
+	}
+	out := make(map[string][]string, len(chunk))
+	for slug, path := range assignments {
+		if _, ok := allowed[slug]; !ok {
+			continue
+		}
+		if path == nil {
+			path = []string{}
+		}
+		out[slug] = path
+	}
+	return out
+}
+
+// validateTaxonomyAssignments checks a planner reply against the chunk it was
+// asked to classify. missing lists, in chunk order, the slugs the reply did not
+// name at all; unknown lists, sorted, slugs the reply named that are not in the
+// chunk (ignored when the plan is cached). A named slug with an explicit empty
+// path counts as answered (unclassifiable), not missing.
+func validateTaxonomyAssignments(
+	chunk []wikiTaxonomyItem, assignments map[string][]string,
+) (missing []string, unknown []string) {
+	allowed := make(map[string]struct{}, len(chunk))
+	for _, it := range chunk {
+		allowed[it.slug] = struct{}{}
+		if _, ok := assignments[it.slug]; !ok {
+			missing = append(missing, it.slug)
+		}
+	}
+	for slug := range assignments {
+		if _, ok := allowed[slug]; !ok {
+			unknown = append(unknown, slug)
+		}
+	}
+	sort.Strings(unknown)
+	return missing, unknown
+}
+
+// encodeTaxonomyAssignments serializes a coverage-complete chunk plan in the
+// same JSON shape the planner returns, so a cached checkpoint built from a
+// retry merge parses back into the exact verified mapping.
+func encodeTaxonomyAssignments(chunk []wikiTaxonomyItem, assignments map[string][]string) []byte {
+	type assignment struct {
+		Slug string   `json:"slug"`
+		Path []string `json:"path"`
+	}
+	out := struct {
+		Assignments []assignment `json:"assignments"`
+	}{Assignments: make([]assignment, 0, len(chunk))}
+	for _, it := range chunk {
+		path, ok := assignments[it.slug]
+		if !ok {
+			continue
+		}
+		if path == nil {
+			path = []string{}
+		}
+		out.Assignments = append(out.Assignments, assignment{Slug: it.slug, Path: path})
+	}
+	raw, err := json.Marshal(out)
+	if err != nil {
+		return nil
+	}
+	return raw
 }

@@ -1252,6 +1252,32 @@ func (r *wikiPageRepository) ListPagesCursor(
 	return pages, nextCursor, nil
 }
 
+// ListRootPagesForRefile returns up to `limit` live entity/concept pages at the
+// wiki root (folder_id NULL or empty string), ordered by slug ascending and
+// paginated by the last slug seen. Archived pages are excluded, matching the
+// directory.
+func (r *wikiPageRepository) ListRootPagesForRefile(
+	ctx context.Context, kbID, afterSlug string, limit int,
+) ([]*types.WikiPage, error) {
+	if limit <= 0 {
+		limit = 60
+	}
+	q := r.db.WithContext(ctx).
+		Where("knowledge_base_id = ? AND (folder_id IS NULL OR folder_id = '')", kbID).
+		Where("page_type IN ?", []string{types.WikiPageTypeEntity, types.WikiPageTypeConcept}).
+		Where("status <> ?", types.WikiPageStatusArchived).
+		Order("slug ASC").
+		Limit(limit)
+	if afterSlug = strings.TrimSpace(afterSlug); afterSlug != "" {
+		q = q.Where("slug > ?", afterSlug)
+	}
+	var pages []*types.WikiPage
+	if err := q.Find(&pages).Error; err != nil {
+		return nil, err
+	}
+	return pages, nil
+}
+
 // ListByTypeRecent returns up to `limit` summary-typed pages ordered
 // by updated_at DESC, projected to slug/title/summary. Used by the
 // rebuildIndexPage first-time generation path — historically that

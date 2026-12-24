@@ -1,0 +1,220 @@
+# Wiki 根目录归位 + 逐句出处重构方案
+
+- 日期：2026-12-24
+- 分支：`refactor/wiki-reliability`
+- 范围：解决「wiki 根目录残留 1004 个页面」与「wiki 知识没有逐句出处/原文链接」两个问题，另含 13 个泄漏模型思考过程的坏页、4 个畸形 slug 的数据修复。
+- 不改：正文全量重生成（除专项修复）；不改用户手工编辑过的页面内容与归档位置。
+
+## 0. 现状证据（2026-12-24，222 实测）
+
+### 0.1 根目录页面
+
+| 事实 | 证据 |
+|---|---|
+| KB `30aca34a` 共 4333 页（entity 3344 / concept 980 / summary 8 / index 1） | DB 查询 |
+| `folder_id=''` 且 `category_path=[]` 的页面 **1004**（占 23%） | DB 查询 |
+| 其中 **994 页来自《西部女人事情》(`17fffa37`)**；其他 7 篇每篇只有 1–2 个根页（即 summary/index） | DB 查询 |
+| 根页创建日：12-21 683 个、12-22 66 个（其余为后续重跑更新） | DB 查询 |
+| plan 对每个 slug 允许空路径（未分类），解析不校验覆盖 | `internal/application/service/wiki_ingest_taxonomy.go:52, 483-505` |
+| 空路径不建文件夹；Reduce 只在 plan 有映射时赋 `FolderID` | `wiki_ingest_taxonomy.go:286-316`、`wiki_ingest_batch.go:3075-3079` |
+| 全 chunk planned 即写 `TaxonomyDone=true`；之后重试 `skipTaxonomy` 直接跳过规划 | `wiki_ingest_progress.go:640-678`、`wiki_ingest_batch.go:960`、`wiki_ingest_progress.go:578-596` |
+| frozen tree + 缓存校验在 12-22 19:03 才上线 | commit `5887e7148` |
+
+### 0.2 出处与链接
+
+| 事实 | 证据 |
+|---|---|
+| `source_refs`（文档级）覆盖 4332/4333 页；`chunk_refs` 覆盖 3376 页；`out_links` 4060 页；正文含 `[[slug|title]]` 的页面 4060 页 | DB 查询 |
+| 页面正文 0 处 markdown 来源链接；仅 56 页以自然语言出现「第N页」字样（非结构化） | DB 查询 |
+| UI 只在页脚列文档级「来源」，点击打开文档详情卡片（无页锚点） | `WikiBrowser.vue:257-265`、`KnowledgeBase.vue:1747-1750` |
+| `WikiSourceNotes.vue` 依赖 `contributions`，但 `wiki_page_contributions` 全库仅 3 行——只有 hub 页（≥64KB 或 ≥32 来源）写分节 | `WikiSourceNotes.vue:1-8`、`wiki_ingest_hub.go:25-41` |
+| 生成侧提示词**明确禁止**输出 chunk 句柄，正文不含任何可点出处 | `internal/agent/prompts_wiki.go:403-404` |
+| 出处方案已设计（P0/P1/P2）但未实施 | `docs/analysis/wiki-page-citations-plan.md` |
+
+### 0.3 附带发现
+
+- **13 个页面正文泄漏模型思考过程**（以 `Let me analyze this task carefully...` 开头）：`entity/wang-zhen`（47302 字符）、`entity/peng-de-huai`、`concept/si-yang-guan-li`、`entity/kangbanyin`、`concept/zhang-huizhong-yundong`、`entity/xinjiang-junqu-houqin-yunshubu`、`entity/mogu-lake-reservoir`、`entity/alideng-nainai`、`entity/guan-tu-liang-nong-ju`、`concept/anlao-qouchou`、`entity/dongbei-guoying-nongchang`、`concept/jianguo-liye-lijia`、`summary/fe66c7a7-...`；11 个更新于 12-22，2 个更新于 12-24。
+- **4 个畸形 slug**：`conceptyang-yu-zhi-gong`、`concept:renongshujing`、`concept funü xingzheng guanli`、`concept Song-zi-fan-xiang`。
+- 376 页 slug 前缀与 `wiki_path` 类型不一致（如 slug `concept/nvbing-diaodong-zhuangang` vs wiki_path `entity/女兵调动转岗`）。
+- 211 个文件夹（41 个顶层），`category_path` 深度只有 1 或 2。
+
+## 1. 目标与不变式
+
+1. **目录不变式**：`entity` / `concept` 页面不得停留在根目录；根目录只允许系统页（`index`、`summary`）。无法分类的页面进入显式 `待分类` 文件夹，而不是静默留在根。
+2. **规划覆盖不变式**：taxonomy 每个 chunk 必须对 chunk 内**每个 slug** 给出结果；缺失视为 chunk 未完成（不缓存、不置 `TaxonomyDone`），补齐或显式降级后才算完成。
+3. **保留用户修改**：已归档页面、用户手工移动过的页面、`last_edit_source` 非 pipeline 的页面默认不参与回填。
+4. **出处可审计、可点击**：新增事实句带 `[第N页]` 标记；标记页码只能来自该页实际引用 chunk 的 locator 白名单；sidecar 记录 marker→文档/chunk/page 映射；点击打开原文并定位到该页。
+5. **不静默降级**：无效标记、无法生成出处的页面必须记录降级信息，不得伪造链接或静默丢弃。
+6. **迁移编号**：当前最高 000149；显示层预留 000150，本方案出处 sidecar 使用 000151（若先做出处，则两者顺延，避免撞号）。
+
+## 2. Track A：目录归档（taxonomy）重构
+
+### A1 防复发（生成侧，无模型成本）
+
+**A1.1 chunk 覆盖校验**（`wiki_ingest_taxonomy.go`）
+
+- 新增 `validateTaxonomyAssignments(chunk []wikiTaxonomyItem, assignments map[string][]string) (missing []string, unknown []string)`：
+  - `missing`：chunk 内存在、输出里没有的 slug；
+  - `unknown`：输出里存在、chunk 内没有的 slug（丢弃并 warn）。
+- `parseTaxonomyAssignments` 返回结构不变；在 `planBatchTaxonomy` 每个 chunk 完成后调用校验：
+  - `missing` 非空 → 该 chunk **不写 checkpoint、不计 planned、`complete=false`**；
+  - 在同一轮内做一次纠错重试（把 `missing` slug 列表追加到重试提示，最多 2 次尝试/chunk），仍缺失则留待下一轮（checkpoint 机制已有，不破坏冻结树缓存键）。
+- 显式空路径 `[]`：允许但计数；不再把 `entity/concept` 写到根——`resolvePlannedFolders` 对 `len(clean)==0` 的 slug 统一映射到可配置文件夹 `WEKNORA_WIKI_UNFILED_FOLDER`（默认 `待分类`，不存在则创建）。这样任何成功规划的 entity/concept 都有一个可见文件夹。
+
+**A1.2 `TaxonomyDone` 语义收紧**（`wiki_ingest_progress.go:640-678`）
+
+- `complete` 仅在「所有 chunk planned 且 coverage 校验 100%」时为 true；
+- `persistPlannedTaxonomy` 写入 `PlannedFolders` 时同时写入 `待分类` 映射（不能因为空字符串被跳过）；
+- 保持现有 partial resume 行为：未完成则 `TaxonomyDone=false`，下一轮只补未计划 chunk（checkpoint 复用）。
+
+**A1.3 可观测性**
+
+- 日志：`taxonomy chunk %d/%d coverage missing=%d`、`taxonomy unfiled fallback=%d`；
+- 可选：给落入 `待分类` 的页面写 `wiki_page_issues`（复用现有 lint issue 表，前端可展示），便于人工整理。
+
+### A2 存量回填（维护能力）
+
+**A2.1 服务方法**（建议放在 `wiki_ingest` 或 `wiki_page` 服务）
+
+```
+RefileWikiRootPages(ctx, kbID string, tenantID uint64, req {cursor, limit, dryRun, onlySlugs}) (result, nextCursor, error)
+```
+
+- 选取：`wiki_pages WHERE knowledge_base_id=$kb AND deleted_at IS NULL AND (folder_id IS NULL OR folder_id='') AND page_type IN ('entity','concept')`（默认排除 `summary/index`；`last_edit_source` 非 pipeline/空 的页面默认跳过，`force=true` 可包含）；按 slug 排序游标分页（`slug > cursor`）。
+- 构造 taxonomy items：`title` + `about`（优先 `summary`，否则正文前 120 字符去 markdown）。
+- 复用 `planBatchTaxonomy`（chunk 60，`WEKNORA_WIKI_TAXONOMY_PARALLEL` 现有并行度）；checkpoint 用合成 knowledge_id `refile:<kbID>`，stage 复用 `types.WikiStageTaxonomyPlan`，每 chunk 落盘、可断点续跑；结束时清理该合成 checkpoint 行。
+- `resolvePlannedFolders` 生成/复用文件夹；`MovePage`（`wiki_page.go`，仅 `UpdateMeta`，重算 `category_path/wiki_path/depth`，**不改正文、不 bump version**）。
+- `dryRun=true`：只返回 `[{slug,title,path,folder_id}]` 与统计，不写 DB；同时输出未分配/显式空路径列表。
+- 幂等：已归位页面不再选中；重复调用无副作用。
+
+**A2.2 HTTP 接口**
+
+- `POST /api/v1/knowledgebase/:kb_id/wiki/refile-root`（沿用 `OwnedWikiKBOrAdmin` 权限）
+- body：`{ "dry_run": true, "cursor": "", "limit": 60, "force": false }`
+- 响应：`{ "processed": 60, "planned": 58, "unfiled": 2, "applied": 60, "next_cursor": "entity/xxx", "items": [...] }`
+- 同步单 chunk（1 次 ~60 slug 规划调用 ≈ 30–60s），由运维脚本循环调用直到 `next_cursor` 为空；不新增 worker 类型，避免改任务框架。222 上 994 页 ≈ 17 次调用。
+
+**A2.3 测试**
+
+- `validateTaxonomyAssignments` 单测：全覆盖 / 缺失 / 未知 slug / 显式空路径；
+- `planBatchTaxonomy`：缺失 chunk 不缓存、`complete=false`、补齐后复用 checkpoint；
+- `RefileWikiRootPages`：分页游标、dry-run 不写、apply 只改 folder/meta、已有归档页不动、用户编辑页默认跳过、`待分类` 兜底。
+
+### A3 落地步骤（222）
+
+1. 部署新二进制；
+2. `dry_run=true` 全量跑一遍，人工抽查映射分布；
+3. `dry_run=false` 分页跑完；
+4. 验收 SQL：根页中 `entity/concept = 0`（仅剩 index/summary）；`version` 无变化；`folder_id` 全部非空；抽看页面内容未变。
+
+## 3. Track B：逐句出处与原文链接（citations）重构
+
+### B0 协议与存储
+
+- **行内标记**：PDF 来源用 `[第N页]`；P0 只对 PDF 启用（有 `SourceLocator.Page` 的 chunk）。非 PDF（docx/slide/sheet/text/section/time）P0 不产出行内标记，保留页脚文档级来源，后续按 locator 类型扩展（`[第N段]` 等）。
+- **sidecar**：迁移 `000151_wiki_page_citations.up.sql`，`wiki_pages` 增加 `citations JSONB NOT NULL DEFAULT '[]'`。结构（按正文出现顺序）：
+
+```json
+[
+  {
+    "index": 0,
+    "marker": "第12页",
+    "page": 12,
+    "doc_id": "17fffa37-...",
+    "chunk_ids": ["aa6cd84c-..."],
+    "locator_hash": "...",
+    "candidates": [{"doc_id": "...", "page": 12, "chunk_ids": ["..."]}]
+  }
+]
+```
+
+- **多文档同页歧义**：`candidates` 保留所有匹配的文档/页；渲染按 `index` 消费（正文第 n 个 `[第N页]` 对应 sidecar 第 n 条），多候选时优先取本页 `source_refs` 顺序的第一个，P1 可在 chip 上做文档下拉。
+- **写入事务**：sidecar 与正文在同一次页面写事务提交（复用 `UpdatePage` / progress commit；需同步修改 `repository/wiki_page.go` 的更新列与 `wiki_page_write_snapshot` 的字段拷贝）。`wiki_page_contributions`（hub 路径）增加 `citations JSONB`（同一迁移或 000152），P0 先支持普通整页重写路径，hub 分节路径在 P1 跟进。
+
+### B1 生成侧（reduce / `wiki_page_modify`）
+
+1. **扩展 evidence 解析**：`resolveCitedChunks`（`wiki_ingest_cite.go:549-639`）改为返回 `map[chunkID]citedEvidence{Content, Pages []int, DocID}`，chunk 的 `SourceLocators` 已在 `ListChunksByID` 行上，无需额外查询。
+2. **提示词注入**：`<new_information>` 里每个 chunk 块前加页码标签（如 `〔第12页〕`，页码来自该 chunk 的 locator；多页范围渲染 `第12–14页`）；同一文档下的 chunk 仍按现有格式。
+3. **提示词协议**（`internal/agent/prompts_wiki.go:400-419, 463-482`）：
+   - 替换「No Inline Chunk IDs」为：chunk 句柄（`[c003]`）仍禁止输出；**事实句（时间/地点/人物/事件/数字）必须以 `[第N页]` 结尾**，N 只能取提示词中该页 chunks 提供的页码；无页码支持的陈述改写为不精确表述或删除；
+   - 保留原有 SUMMARY 首行、编译者口吻、`[[slug|title]]` 规则；
+   - 续写提示 `WikiPageModifyContinuationPrompt` 补一句：标记格式与上文一致。
+4. **清理兼容**：`stripWikiInlineChunkCitations`（`wiki_page.go:31`）只剥离 `[cNNN]`，不得剥离 `[第N页]`；`slugHandles` 不影响页码标记。
+
+### B2 校验、降级与落库
+
+1. **提取与校验**（新文件 `wiki_ingest_citations.go`）：
+   - `extractCitationMarkers(content) []{Index, Page, Start, End}`：正则 `\[第(\d+)页\]`；
+   - **页码白名单**：本页可用页码集合 = 本轮 additions 提供的 chunk 页码 ∪ 既有页面 remaining chunks 的页码（retract 场景排除被撤文档）；越界页码为 `invalid`。
+   - **事实句缺失抽样**（可选、先只观测）：按句切分，统计含数字/年份/人名/地名的句子无标记比例，记录指标，不阻断（P2 再决定是否 strict）。
+2. **处置策略**（避免把整篇文档烧成 failed）：
+   - 有 invalid 页码：先做 1 次定向修复调用（只要求改正列出的 invalid 标记），成本可控；
+   - 仍 invalid：**剥离 invalid 标记**并写 `citations.degraded=true`、`invalid_removed=N`，页面照常写入——显式降级而非静默；
+   - 无任何标记：页面照常写入，sidecar 为空，指标记录（不阻断 P0；如产品要求强制，可加 `WEKNORA_WIKI_CITATION_STRICT` 开关，默认 off）。
+   - 说明：原方案文档写「越界拒写」，但结合现有页预算耗尽会连坐整篇 failed 的机制，建议改为「修复一次 + 显式降级」，以免单页校验把长文档拖入终态失败。
+3. **sidecar 构建**：
+   - 逐标记匹配 `candidates`（同一页码可能来自多文档/多 chunk）→ 生成条目，`index` 为出现序号；
+   - 与正文一起通过 progress commit 写入 `wiki_pages.citations`；
+   - retract：正文重写时若仍残留被撤文档页标记，按 invalid 剥离，sidecar 同步过滤。
+4. **思考过程防泄漏**（顺带）：在 reduce 输出解析处增加校验——content 以 `Let me analyze` / 含 `<think`、`Thinking Process` 等开头/片段时视为解析失败重试或剥离，避免再次产生 0.3 中的坏页。
+
+### B3 链接目标（点开原文）
+
+- 端点：`GET /api/v1/knowledgebase/:kb_id/wiki/pages/*slug/source?index=<citation index>`（可选 `?doc_id=&page=` 供页面直接引用）
+  - 校验：页面存在；`doc_id` ∈ 页面 `source_refs`（或 `citations[].candidates`）；返回 `{doc_id, page, chunk_ids, locator}` 或直接 302 到现有文档预览/文件代理并带 locate 参数；
+  - 权限复用 wiki 页面读权限（与 `GetPage` 同一守卫）。
+- 前端（P1）：
+  - `WikiMarkdownBody.vue` / WikiBrowser 渲染层：扫描 sidecar，把正文第 n 个 `[第N页]` 替换为 citation chip（样式复用现有引用徽章）；点击调 `source?index=n` 打开文档预览并定位到该页（复用聊天引用已有 `ChatReferenceSourceView` locate 能力）；
+  - 旧页面（sidecar 为空）：正文无 chip，页脚文档来源保留；显示「旧版构建：无逐行出处」提示；
+  - 编辑态保持纯文本 `[第N页]`。
+
+### B4 旧页面兜底（不动正文也能给出处）
+
+- 新增只读接口/面板：`GET .../wiki/pages/*slug/sources`（或复用 GetPage 返回字段）按 `chunk_refs` 批量取 chunk 的 `SourceLocators` 与 `Quote`，返回「参考原文片段」列表：`文档标题 · 第N页 · 引用片段`，每条可点开定位；
+- 现有 3376 页有 `chunk_refs`，部署后立即获得页级证据列表；缺失 `chunk_refs` 的页面只显示文档级来源；
+- 不伪造逐句关联：旧页面不生成 `[第N页]`；如需逐句出处，走可选回填任务（按 chunk 重新生成，成本高，默认不做）。
+
+### B5 观测与测试
+
+- 指标/日志：每页 `citation_count / sentence_count`、invalid 标记数、剥离降级页数、无出处文档比例；
+- 单测：marker 解析、白名单（含多文档同页）、修复/剥离降级、sidecar 与正文对齐、retract 清理、snapshot 写列；handler 鉴权；前端 chip 渲染与旧页降级。
+
+## 4. Track C：附带数据修复
+
+| 项 | 数量 | 方案 | 风险 |
+|---|---|---|---|
+| 泄漏思考过程页面 | 13 | 优先用新增的单页重建维护能力（按 `chunk_refs` 重跑 reduce）重写；或在 P1 前用编辑接口人工重写 3–5 个高频页（王震、彭德怀等） | 重建需注意冻结计划中这些页的 contributions；先备份 content 到 revisions |
+| 畸形 slug | 4 | 规范化为 `concept/<slugify>`，同步改 `[[old|...]]` 正文引用、`source_refs` 不变，最后调用现有 `/wiki/rebuild-links` 重建 in/out links | 旧 slug 引用若在 summary/index 中需一并替换 |
+| slug/wiki_path 不一致 | 376 | 核对是否历史 page_type 变更后未刷新；用现有 `normalizeWikiHierarchy` 批量重算 `wiki_path/depth`（不改内容） | 先 dry-run 对比样例 |
+| 根目录页面 | 1004 | Track A2 回填 | 先 dry-run |
+
+## 5. 分期与工作量（粗估）
+
+| 期 | 内容 | 估时 |
+|---|---|---|
+| **A-P0** | 覆盖校验 + 待分类兜底 + TaxonomyDone 语义 + `RefileWikiRootPages` + 分块接口 + 单测 | 1.5–2 天 |
+| **A-P1** | 222 部署，dry-run 审查 → apply 归位 994 页；验收 | 0.5 天 + 运行时间（~17 次调用） |
+| **B-P0** | 迁移 000151 + evidence 页码注入 + 提示词协议 + 校验/剥离降级 + sidecar 原子写入 + 单测 | 2–3 天 |
+| **B-P1** | `/source` 端点 + 前端 chip/预览定位 + 旧页「无行内出处」提示 | 2 天 |
+| **B-P2** | 旧页 chunk 证据列表接口 + 面板；指标；可选回填 | 1 天 |
+| **C** | 13 坏页重建 + 4 slug 修复 + 376 wiki_path 重算 | 1 天（依赖单页重建能力） |
+
+推荐顺序：**A-P0 → A-P1（先把根目录清干净）→ B-P0 → B-P1 → B-P2 → C**；C 的 13 个坏页可与 A-P1 并行准备（先备份 revisions）。
+
+## 6. 风险与回滚
+
+| 风险 | 影响 | 缓解 |
+|---|---|---|
+| 回填错误归档 | 页面进错文件夹 | dry-run 先审；映射可再调；MovePage 只改元数据、版本不变，可按记录回滚 |
+| 覆盖校验导致 taxonomy 永不完成 | 文档卡在 taxonomy | 每 chunk 有限次纠错 + 2 轮后显式落 `待分类`（`complete=true`），不无限重试 |
+| `[第N页]` 页码幻觉/多文档同页歧义 | 链接指错原文 | 白名单校验 + invalid 修复/剥离 + sidecar `candidates` 顺序消费 |
+| 出处校验拖慢/阻断 reduce | 长文档失败 | 校验只做「白名单」硬门槛；缺失抽样先观测；不把校验失败直接升级为整篇终态失败 |
+| 迁移撞号 | 无法启动 | 000150 显示层预留；本方案用 000151，若顺序变化两边统一顺延 |
+| hub 页面（contributions 路径）未覆盖 | hub 页无行内出处 | P0 明确只覆盖整页重写路径；hub 路径的 sidecar 在 P1 补齐，旧 hub 页走 B4 证据列表 |
+
+## 7. 待确认决策
+
+1. 无法分类的 entity/concept 是落 `待分类` 文件夹（本方案要求），还是允许留在根目录？——建议 `待分类`，根目录只留 index/summary。
+2. 回填是否默认排除 `last_edit_source` 为用户/手动的页面？——建议排除，`force=true` 才包含。
+3. 出处校验越界时采用「修复 1 次 + 剥离并显式降级」还是原计划的「拒写该页」？——建议前者，避免单页拖入整篇终态失败。
+4. 13 个泄漏思考过程的页面：立即用维护能力重建，还是先人工重写高频页？

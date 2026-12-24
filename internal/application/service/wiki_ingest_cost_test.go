@@ -468,7 +468,7 @@ func longWikiSlugResponse(slug string) func(context.Context, string, string, int
 		case "wiki_chunk_citation":
 			return `{"citations":{},"new_slugs":[]}`, nil
 		case "wiki_taxonomy_plan":
-			return `{"assignments":[]}`, nil
+			return `{"assignments":[{"slug":"` + slug + `","path":["专题"]}]}`, nil
 		case "wiki_deduplication":
 			return `{"decisions":[]}`, nil
 		case "wiki_page_modify":
@@ -611,7 +611,11 @@ func wikiCostFixtureResponse(purpose string, n int) (string, error) {
 	case "wiki_chunk_citation":
 		return `{"citations":{},"new_slugs":[]}`, nil
 	case "wiki_taxonomy_plan":
-		return `{"assignments":[]}`, nil
+		var assignments []string
+		for i := 0; i < n; i++ {
+			assignments = append(assignments, fmt.Sprintf(`{"slug":"entity/topic-%d","path":["专题"]}`, i))
+		}
+		return `{"assignments":[` + strings.Join(assignments, ",") + `]}`, nil
 	case "wiki_deduplication":
 		return `{"decisions":[]}`, nil
 	case "wiki_page_modify":
