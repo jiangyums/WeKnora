@@ -3331,6 +3331,8 @@ func wikiPromptPurpose(promptTpl string) string {
 		return "wiki_taxonomy_plan"
 	case agent.WikiDeduplicationPrompt:
 		return "wiki_deduplication"
+	case agent.WikiCitationRepairPrompt:
+		return "wiki_citation_repair"
 	case agent.WikiIndexIntroPrompt, agent.WikiIndexIntroUpdatePrompt:
 		return "wiki_index_intro"
 	default:

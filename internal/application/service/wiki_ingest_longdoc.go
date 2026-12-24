@@ -868,6 +868,9 @@ func validateSummaryLLMResult(label string, res wikiTemplateResult) error {
 	if strings.TrimSpace(res.Content) == "" {
 		return fmt.Errorf("%s returned empty content", label)
 	}
+	if marker := detectLeakedWikiReasoning(res.Content); marker != "" {
+		return fmt.Errorf("%s leaked model reasoning (%q)", label, marker)
+	}
 	return nil
 }
 

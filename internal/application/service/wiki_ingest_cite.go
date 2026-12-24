@@ -543,14 +543,16 @@ func (s *wikiIngestService) classifyChunkCitations(
 
 // resolveCitedChunks loads the content of every chunk referenced by the
 // given additions in a single batched query per knowledge ID, returning a
-// map[chunkID]content. Missing / out-of-tenant chunk IDs are silently skipped
-// (logged at warn level) so the Reduce phase can gracefully fall back to the
-// Details paraphrase.
+// map[chunkID]citedChunk. Each entry carries the enriched content plus the
+// PDF pages / document id / locator fingerprint the Reduce phase needs to
+// inject page labels and build the citation sidecar. Missing / out-of-tenant
+// chunk IDs are silently skipped so Reduce can fall back to the Details
+// paraphrase.
 func (s *wikiIngestService) resolveCitedChunks(
 	ctx context.Context,
 	tenantID uint64,
 	additions []SlugUpdate,
-) map[string]string {
+) map[string]citedChunk {
 	// Group chunk IDs by knowledge ID — chunk repo queries are scoped by
 	// tenant but not by knowledge, so we could fetch everything in one go.
 	// We batch per knowledge anyway to keep the IN(...) list bounded for
@@ -576,7 +578,7 @@ func (s *wikiIngestService) resolveCitedChunks(
 		return nil
 	}
 
-	out := make(map[string]string)
+	out := make(map[string]citedChunk)
 	for _, idSet := range byKnowledge {
 		ids := make([]string, 0, len(idSet))
 		for id := range idSet {
@@ -632,31 +634,15 @@ func (s *wikiIngestService) resolveCitedChunks(
 			if ocr := ocrByParent[c.ID]; len(ocr) > 0 {
 				content = appendScannedPageText(content, append([]*types.Chunk{c}, ocr...))
 			}
-			out[c.ID] = content
+			out[c.ID] = citedChunk{
+				Content:     content,
+				DocID:       c.KnowledgeID,
+				Pages:       citedChunkPages(c),
+				LocatorHash: citedChunkLocatorHash(c),
+			}
 		}
 	}
 	return out
-}
-
-// collectCitedChunkContent materializes the verbatim content of every
-// referenced chunk, concatenated in the order provided. Chunk IDs that can't
-// be resolved are silently dropped (logged upstream).
-func collectCitedChunkContent(chunkIDs []string, contentByID map[string]string) string {
-	if len(chunkIDs) == 0 || len(contentByID) == 0 {
-		return ""
-	}
-	var sb strings.Builder
-	for _, id := range chunkIDs {
-		content, ok := contentByID[id]
-		if !ok || strings.TrimSpace(content) == "" {
-			continue
-		}
-		if sb.Len() > 0 {
-			sb.WriteString("\n\n")
-		}
-		sb.WriteString(content)
-	}
-	return sb.String()
 }
 
 // mergeCitationsIntoItems backfills SourceChunks on every extractedItem from

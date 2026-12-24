@@ -97,19 +97,19 @@ func TestResolveCitedChunksEnrichesWithImageInfo(t *testing.T) {
 	if !ok {
 		t.Fatalf("cited chunk missing from result: %v", out)
 	}
-	if !strings.Contains(enriched, "<image url=\""+handle+"\">") ||
-		!strings.Contains(enriched, "Quarterly revenue by region") {
-		t.Fatalf("cited content not enriched with caption:\n%s", enriched)
+	if !strings.Contains(enriched.Content, "<image url=\""+handle+"\">") ||
+		!strings.Contains(enriched.Content, "Quarterly revenue by region") {
+		t.Fatalf("cited content not enriched with caption:\n%s", enriched.Content)
 	}
-	if strings.Contains(enriched, "DECORATIVE_CAPTION_MUST_NOT_APPEAR") {
-		t.Fatalf("disabled image child leaked into enrichment:\n%s", enriched)
+	if strings.Contains(enriched.Content, "DECORATIVE_CAPTION_MUST_NOT_APPEAR") {
+		t.Fatalf("disabled image child leaked into enrichment:\n%s", enriched.Content)
 	}
 	// The original Markdown must survive the enrichment, not be replaced.
-	if !strings.Contains(enriched, "![chart]("+handle+")") {
-		t.Fatalf("original markdown image lost during enrichment:\n%s", enriched)
+	if !strings.Contains(enriched.Content, "![chart]("+handle+")") {
+		t.Fatalf("original markdown image lost during enrichment:\n%s", enriched.Content)
 	}
 
-	if got := out["chunk-plain"]; got != "Plain text with no images at all." {
+	if got := out["chunk-plain"].Content; got != "Plain text with no images at all." {
 		t.Fatalf("image-free cited chunk must pass through unchanged, got:\n%s", got)
 	}
 }
@@ -158,8 +158,8 @@ func TestResolveCitedChunksRetainsScannedOCR(t *testing.T) {
 			out := svc.resolveCitedChunks(context.Background(), 1, []SlugUpdate{
 				{KnowledgeID: "kn-1", SourceChunks: []string{cited[0].ID}},
 			})
-			if strings.Count(out[parent.ID], text) != 1 {
-				t.Fatalf("Reduce must receive OCR exactly once: %q", out[parent.ID])
+			if strings.Count(out[parent.ID].Content, text) != 1 {
+				t.Fatalf("Reduce must receive OCR exactly once: %q", out[parent.ID].Content)
 			}
 		})
 	}
@@ -179,11 +179,11 @@ func TestResolveCitedChunksExcludesDisabledScannedEvidence(t *testing.T) {
 		out := svc.resolveCitedChunks(context.Background(), 1, []SlugUpdate{
 			{KnowledgeID: "kn-1", SourceChunks: []string{parent.ID}},
 		})
-		if strings.Contains(out[parent.ID], "DISABLED_TEXT") {
-			t.Fatalf("disabled evidence reached Reduce: %q", out[parent.ID])
+		if strings.Contains(out[parent.ID].Content, "DISABLED_TEXT") {
+			t.Fatalf("disabled evidence reached Reduce: %q", out[parent.ID].Content)
 		}
-		if disabledParent && out[parent.ID] != "" {
-			t.Fatalf("disabled parent reached Reduce: %q", out[parent.ID])
+		if disabledParent && out[parent.ID].Content != "" {
+			t.Fatalf("disabled parent reached Reduce: %q", out[parent.ID].Content)
 		}
 	}
 }

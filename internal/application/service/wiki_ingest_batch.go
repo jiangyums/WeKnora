@@ -2591,10 +2591,20 @@ func (s *wikiIngestService) reduceSlugUpdatesOnce(
 			affectedType = "ingest" // Additions override retracts type
 		}
 	}
+	retractKIDs := make(map[string]bool, len(retracts))
+	for _, r := range retracts {
+		if r.KnowledgeID != "" {
+			retractKIDs[r.KnowledgeID] = true
+		}
+	}
 
 	if summaryUpdate != nil {
 		storedChars := 0
 		page.Title = summaryUpdate.DocTitle + " - Summary"
+		// Summary pages are document-level synopses without inline page
+		// markers, so any sidecar inherited from an older entity incarnation
+		// must not survive.
+		page.Citations = nil
 		body, line := summaryUpdate.SummaryBody, summaryUpdate.SummaryLine
 		if correcting, _ := ctx.Value(wikiCorrectionKey{}).(bool); exists && correcting {
 			// The frozen candidate already failed the row guard. Reconcile it
@@ -2707,6 +2717,7 @@ func (s *wikiIngestService) reduceSlugUpdatesOnce(
 		return writeSections()
 	}
 
+	var citationEvidence map[string]citedChunk
 	var remainingSourcesContent strings.Builder
 	// remainingSourceCount separates "the page lost every source" (the only
 	// case where collapsing to the empty-page notice is correct) from "its
@@ -2725,11 +2736,6 @@ func (s *wikiIngestService) reduceSlugUpdatesOnce(
 	if len(retracts) > 0 {
 		for _, r := range retracts {
 			fmt.Fprintf(&deletedContent, "<document>\n<title>%s</title>\n<content>\n%s\n</content>\n</document>\n\n", r.DocTitle, r.RetractDocContent)
-		}
-
-		retractKIDs := make(map[string]bool)
-		for _, r := range retracts {
-			retractKIDs[r.KnowledgeID] = true
 		}
 
 		for _, ref := range page.SourceRefs {
@@ -2768,10 +2774,11 @@ func (s *wikiIngestService) reduceSlugUpdatesOnce(
 	}
 
 	if len(additions) > 0 {
-		// Resolve SourceChunks → chunk contents in a single batched query per
-		// knowledge ID, so the <new_information> block can quote the chunks
-		// verbatim instead of relying on the short Details paraphrase.
-		chunkContentByID := s.resolveCitedChunks(ctx, tenantID, additions)
+		// Resolve SourceChunks → chunk contents + page locators in a single
+		// batched query per knowledge ID, so the <new_information> block can
+		// quote the chunks verbatim with page labels instead of relying on the
+		// short Details paraphrase.
+		citationEvidence = s.resolveCitedChunks(ctx, tenantID, additions)
 		// A document summary is shared by every page derived from that document.
 		// Render a deterministic, de-duplicated block before any page-specific
 		// metadata so provider prefix caches can reuse it across parallel reduce
@@ -2779,7 +2786,7 @@ func (s *wikiIngestService) reduceSlugUpdatesOnce(
 		sourceContextByRef := make(map[string]string)
 
 		for _, add := range additions {
-			cited := collectCitedChunkContent(add.SourceChunks, chunkContentByID)
+			cited := collectCitedChunkContent(add.SourceChunks, citationEvidence)
 			// Frame the chunks with the document-level summary body so the
 			// editor model knows BOTH what the document is about AND what
 			// kind of document it is (resume vs announcement vs product
@@ -2941,10 +2948,50 @@ func (s *wikiIngestService) reduceSlugUpdatesOnce(
 			// parsed/stored, so out_links reflect real pages again.
 			updatedContent = slugHandles.decodeContent(updatedContent)
 			updatedSummary, updatedBody := splitSummaryLine(updatedContent)
+			newBody := updatedContent
 			if updatedBody != "" {
-				page.Content = updatedBody
+				newBody = updatedBody
+			}
+			// Build the citation evidence set for this page: every chunk that
+			// was supplied as an addition plus the chunks already recorded on
+			// the page, minus those whose source document is being retracted.
+			pageEvidence := s.pageCitationEvidence(ctx, tenantID, page, citationEvidence, additions, retracts)
+			allowedPages := allowedCitationPages(pageEvidence)
+			if invalid := invalidCitationPages(newBody, allowedPages); len(invalid) > 0 {
+				logger.Warnf(ctx,
+					"wiki ingest: page %s emitted invalid page citations %v (allowed %s); requesting one correction",
+					slug, invalid, formatAllowedPagesForPrompt(allowedPages))
+				repaired, repairErr := s.generateWithTemplate(ctx, chatModel, agent.WikiCitationRepairPrompt, map[string]string{
+					"Body":         newBody,
+					"AllowedPages": formatAllowedPagesForPrompt(allowedPages),
+					"InvalidPages": formatInvalidPagesForPrompt(invalid),
+				})
+				if repairErr == nil {
+					repaired = slugHandles.decodeContent(repaired)
+					_, repairedBody := splitSummaryLine(repaired)
+					if strings.TrimSpace(repairedBody) == "" {
+						repairedBody = strings.TrimSpace(repaired)
+					}
+					if repairedBody != "" && len(invalidCitationPages(repairedBody, allowedPages)) == 0 {
+						newBody = repairedBody
+					}
+				} else {
+					logger.Warnf(ctx, "wiki ingest: citation repair failed for %s: %v", slug, repairErr)
+				}
+			}
+			citationRemoved := 0
+			if stillInvalid := invalidCitationPages(newBody, allowedPages); len(stillInvalid) > 0 {
+				newBody, citationRemoved = stripInvalidCitationMarkers(newBody, allowedPages)
+				logger.Warnf(ctx,
+					"wiki ingest: page %s degraded: stripped %d invalid page citation marker(s) (%v)",
+					slug, citationRemoved, stillInvalid)
+			}
+			page.Content = newBody
+			page.Citations = buildPageCitations(newBody, pageEvidence, page.SourceRefs)
+			if citationRemoved > 0 {
+				applyWikiCitationDegradation(page, citationRemoved)
 			} else {
-				page.Content = updatedContent
+				clearWikiCitationDegradation(page)
 			}
 			if updatedSummary != "" {
 				page.Summary = updatedSummary

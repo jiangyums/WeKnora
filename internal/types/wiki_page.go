@@ -260,6 +260,10 @@ type WikiPage struct {
 	// need to surface the underlying evidence for a wiki page, or to
 	// retract citations when a source document is deleted.
 	ChunkRefs StringArray `json:"chunk_refs" gorm:"type:json"`
+	// Citations is the per-marker sidecar for inline [第N页] page markers in
+	// Content. Each entry maps the nth marker to the source chunks that were
+	// actually supplied to the page editor. Empty for legacy pages.
+	Citations WikiPageCitations `json:"citations,omitempty" gorm:"type:json;not null;default:'[]'" extensions:"x-agent"`
 	// Slugs of pages that link TO this page (backlinks)
 	InLinks StringArray `json:"in_links" gorm:"type:json"`
 	// Slugs of pages this page links to (outbound links)

@@ -1,0 +1,94 @@
+package types
+
+import (
+	"database/sql/driver"
+	"encoding/json"
+	"fmt"
+)
+
+// WikiPageCitationCandidate names one document/page/chunk-set that can
+// support a citation marker in a wiki page body. Multiple candidates appear
+// when the same page number exists in more than one source document.
+type WikiPageCitationCandidate struct {
+	DocID    string   `json:"doc_id"`
+	Page     int      `json:"page"`
+	ChunkIDs []string `json:"chunk_ids"`
+}
+
+// WikiPageCitation is one inline [第N页] marker resolved against the source
+// chunks that were actually given to the page editor. Index is the marker's
+// zero-based order of appearance in the page body.
+type WikiPageCitation struct {
+	Index        int                         `json:"index"`
+	Marker       string                      `json:"marker"`
+	Page         int                         `json:"page"`
+	DocID        string                      `json:"doc_id"`
+	ChunkIDs     []string                    `json:"chunk_ids"`
+	LocatorHash  string                      `json:"locator_hash,omitempty"`
+	Candidates   []WikiPageCitationCandidate `json:"candidates"`
+}
+
+// WikiPageCitations is the JSON sidecar stored in wiki_pages.citations.
+type WikiPageCitations []WikiPageCitation
+
+// Value implements driver.Valuer. A nil/empty slice is stored as [] rather
+// than NULL because the column is NOT NULL DEFAULT '[]'.
+func (c WikiPageCitations) Value() (driver.Value, error) {
+	if len(c) == 0 {
+		return "[]", nil
+	}
+	b, err := json.Marshal([]WikiPageCitation(c))
+	if err != nil {
+		return nil, err
+	}
+	return string(b), nil
+}
+
+// Scan implements sql.Scanner.
+func (c *WikiPageCitations) Scan(value interface{}) error {
+	if value == nil {
+		*c = nil
+		return nil
+	}
+	var raw []byte
+	switch v := value.(type) {
+	case []byte:
+		raw = v
+	case string:
+		raw = []byte(v)
+	default:
+		return fmt.Errorf("WikiPageCitations: unsupported scan type %T", value)
+	}
+	if len(raw) == 0 || string(raw) == "null" {
+		*c = nil
+		return nil
+	}
+	var out []WikiPageCitation
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return err
+	}
+	*c = out
+	return nil
+}
+
+// Clone deep-copies the citation sidecar so write snapshots cannot observe or
+// collide with mutations of the live page value.
+func (c WikiPageCitations) Clone() WikiPageCitations {
+	if c == nil {
+		return nil
+	}
+	out := make(WikiPageCitations, len(c))
+	for i, entry := range c {
+		cloned := entry
+		cloned.ChunkIDs = append([]string(nil), entry.ChunkIDs...)
+		if entry.Candidates != nil {
+			cloned.Candidates = make([]WikiPageCitationCandidate, len(entry.Candidates))
+			for j, cand := range entry.Candidates {
+				cloned.Candidates[j] = cand
+				cloned.Candidates[j].ChunkIDs = append([]string(nil), cand.ChunkIDs...)
+			}
+		}
+		out[i] = cloned
+	}
+	return out
+}

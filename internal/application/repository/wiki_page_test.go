@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS wiki_pages (
     sort_order        INTEGER NOT NULL DEFAULT 0,
     source_refs       TEXT DEFAULT '[]',
     chunk_refs        TEXT DEFAULT '[]',
+    citations         TEXT DEFAULT '[]',
     in_links          TEXT DEFAULT '[]',
     out_links         TEXT DEFAULT '[]',
     page_metadata     TEXT DEFAULT '{}',

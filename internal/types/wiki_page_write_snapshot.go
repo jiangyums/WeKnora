@@ -54,6 +54,7 @@ func cloneWikiPageWriteSnapshot(page *WikiPage) *WikiPage {
 	out.CategoryPath = append(StringArray(nil), page.CategoryPath...)
 	out.SourceRefs = append(StringArray(nil), page.SourceRefs...)
 	out.ChunkRefs = append(StringArray(nil), page.ChunkRefs...)
+	out.Citations = page.Citations.Clone()
 	out.InLinks = append(StringArray(nil), page.InLinks...)
 	out.OutLinks = append(StringArray(nil), page.OutLinks...)
 	out.PageMetadata = append(JSON(nil), page.PageMetadata...)

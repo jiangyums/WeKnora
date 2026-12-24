@@ -312,6 +312,7 @@ func (s *wikiPageService) UpdatePage(ctx context.Context, page *types.WikiPage) 
 	existing.Aliases = append(types.StringArray(nil), page.Aliases...)
 	existing.SourceRefs = page.SourceRefs
 	existing.ChunkRefs = page.ChunkRefs
+	existing.Citations = page.Citations.Clone()
 	existing.PageMetadata = page.PageMetadata
 	existing.ParentSlug = page.ParentSlug
 	existing.FolderID = page.FolderID

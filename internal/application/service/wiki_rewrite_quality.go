@@ -29,9 +29,36 @@ func trimWikiContinuationOverlap(previous, next string) string {
 	return next
 }
 
+// leakedWikiReasoningMarkers are phrases that reasoning-capable models leak
+// into content when thinking is not separated. A page containing any of them
+// is a broken page (observed in production: content began with "Let me
+// analyze this task...", followed by the real page).
+var leakedWikiReasoningMarkers = []string{
+	"Let me analyze",
+	"Let me carefully",
+	"Let me process",
+	"Thinking Process",
+	"<think",
+	"</think",
+}
+
+// detectLeakedWikiReasoning reports the first leaked-reasoning marker found
+// in content, or "" when the content looks clean.
+func detectLeakedWikiReasoning(content string) string {
+	for _, marker := range leakedWikiReasoningMarkers {
+		if strings.Contains(content, marker) {
+			return marker
+		}
+	}
+	return ""
+}
+
 // validateWikiRewrite rejects pathological output before it can become the
 // context of the next rewrite. It never silently discards generated facts.
 func validateWikiRewrite(content string, data map[string]string) error {
+	if marker := detectLeakedWikiReasoning(content); marker != "" {
+		return fmt.Errorf("wiki rewrite quality: leaked model reasoning (%q)", marker)
+	}
 	total := utf8.RuneCountInString(content)
 	seen := make(map[string]bool)
 	shortLines := make(map[string]int)
