@@ -278,6 +278,65 @@ func identityClaimString(v interface{}) string {
 	}
 }
 
+// normalizeWikiSlugPrefix rewrites a freshly proposed slug so its first
+// segment matches the extracted page type. Models occasionally emit
+// "concept/foo" for an entity item or invent a prefix like "event/foo";
+// persisting that verbatim leaves the page with a slug prefix that disagrees
+// with page_type forever (downstream writes key by slug and never re-check).
+// Existing-page slugs are preserved by exact/merge targets, so those are
+// resolved before this helper runs.
+func normalizeWikiSlugPrefix(slug, pageType string) string {
+	slug = strings.TrimSpace(slug)
+	pageType = strings.TrimSpace(pageType)
+	if slug == "" || pageType == "" {
+		return slug
+	}
+	prefix := pageType + "/"
+	if strings.HasPrefix(slug, prefix) {
+		return slug
+	}
+	if i := strings.Index(slug, "/"); i >= 0 {
+		base := slug[i+1:]
+		if base == "" {
+			return slug
+		}
+		return prefix + base
+	}
+	return prefix + slug
+}
+
+// normalizeWikiSlugPrefixLoose is the post-stabilization safety net: fix only
+// prefixes that are not a real wiki page-type namespace (e.g. "event/foo").
+// entity/ and concept/ prefixes are left alone because they may belong to an
+// existing cross-type page reused by exactIdentityTarget (issue #3526).
+func normalizeWikiSlugPrefixLoose(slug, pageType string) string {
+	slug = strings.TrimSpace(slug)
+	pageType = strings.TrimSpace(pageType)
+	if slug == "" || pageType == "" {
+		return slug
+	}
+	prefix := pageType + "/"
+	if strings.HasPrefix(slug, prefix) {
+		return slug
+	}
+	first := slug
+	if i := strings.Index(slug, "/"); i >= 0 {
+		first = slug[:i]
+	}
+	switch first {
+	case types.WikiPageTypeEntity, types.WikiPageTypeConcept, types.WikiPageTypeSummary, types.WikiPageTypeIndex:
+		return slug
+	}
+	base := slug
+	if i := strings.Index(slug, "/"); i >= 0 {
+		base = slug[i+1:]
+	}
+	if base == "" {
+		return slug
+	}
+	return prefix + base
+}
+
 // claimWikiIdentitySlug reserves one slug for a normalized (KB, page type,
 // title) identity before Reduce starts. Standard mode uses Redis so concurrent
 // batches/processes converge; the batch-local map covers Lite mode and a Redis
@@ -416,6 +475,8 @@ func (s *wikiIngestService) stabilizeExtractedIdentities(
 			authoritative = true
 		} else if target := mergeTargets[originalSlug]; target != "" {
 			item.Slug = target
+		} else {
+			item.Slug = normalizeWikiSlugPrefix(item.Slug, pageType)
 		}
 		identity := normalizeWikiIdentityTitle(item.Name)
 		if !authoritative {
@@ -695,6 +756,8 @@ func (s *wikiIngestService) remapSlugUpdatesByIdentity(
 	for _, updates := range slugUpdates {
 		for _, u := range updates {
 			if u.Type == types.WikiPageTypeEntity || u.Type == types.WikiPageTypeConcept {
+				u.Slug = normalizeWikiSlugPrefixLoose(u.Slug, u.Type)
+				u.Item.Slug = normalizeWikiSlugPrefixLoose(u.Item.Slug, u.Type)
 				title := u.Item.Name
 				if title == "" {
 					title = u.Slug
