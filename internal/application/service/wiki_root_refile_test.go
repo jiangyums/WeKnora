@@ -194,9 +194,8 @@ func TestWikiRootRefilerIncompletePlanKeepsCursorAndMovesNothing(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, res.Complete)
 	require.Equal(t, "entity/0", res.NextCursor, "an incomplete plan must not advance the cursor")
-	require.Equal(t, 1, res.Planned)
-	require.Equal(t, 1, res.Applied, "planned pages still make progress")
-	require.Equal(t, map[string]string{"entity/a": "folder-人物"}, wikiSvc.moved,
-		"only the covered slug is moved; the uncovered one stays at root")
+	require.Zero(t, res.Planned, "a chunk that stays incomplete contributes no assignments")
+	require.Zero(t, res.Applied, "nothing is moved when the only chunk stays incomplete")
+	require.Empty(t, wikiSvc.moved, "uncovered pages stay at root")
 	require.Equal(t, 2, m.count("wiki_taxonomy_plan"), "one initial call + one coverage retry")
 }
