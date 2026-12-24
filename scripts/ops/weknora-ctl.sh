@@ -11,7 +11,7 @@
 #   模型     大模型 systemd qwen4.service（atx-4.6bpw）↔ 小模型 IQ3（nohup，:8080 alias small）
 #
 # 用法:
-#   weknora-ctl.sh up [core|chat|parse|all]   # 停大模型→起 IQ3(small,128k,关思考)→必需组件；场景附加
+#   weknora-ctl.sh up [core|chat|parse|all]   # 停大模型→起 IQ3(small,200K,关思考)→必需组件；场景附加
 #   weknora-ctl.sh down                      # 停 weknora-app/nginx/全部容器 → 退 IQ3 → 恢复大模型
 #   weknora-ctl.sh big                       # 手动恢复大模型（快照参数）
 #   weknora-ctl.sh llama                     # 只重启小模型（服务/容器不动）
@@ -28,7 +28,13 @@ NGINX_UNIT=nginx.service
 APP_ENV="$NATIVE_DIR/app.env"
 LLAMA_BIN=/home/jiang/llamAmpere/llama-server
 LLAMA_PORT=8080
-SMALL_CTX=131072                      # 128K（要 256K 改成 262144 后跑 llama 子命令）
+# 小模型上下文：200K。256K 在 RTX 3090（24G）上加载后只剩 ~4.6G 余量，
+# prefill 的 4096 行 ubatch 会被迫降到 2048（需 ~5.1G scratch）；200K 约省
+# 1.1G KV（~18 KiB/token，sjkvarn4 4-bit 稀疏），让 ubatch 回到 4096。
+SMALL_CTX=204800
+# --ple 指向同一模型的第二个分片（IQ3 首片 + UD-Q4_K_XL 次片）。
+# draft 无需显式参数：llama-server 会按模型元数据自动启用 Qwen4 DFlash2。
+SMALL_PLE=/home/jiang/models/qwen4-gsq-iq3s/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf
 SMALL_LOG=/root/llama_small.log
 BIG_LOG=/root/llama_server.log
 BIG_ARGS=/root/llama-big.args
@@ -124,8 +130,9 @@ llama_start_small(){
   : > "$SMALL_LOG"
   log "小模型 = $m"
   # --reasoning off 全局关思考；control-vector nht 双保险（旧脚本仅 cvec）
+  # draft（Qwen4 DFlash2）由模型元数据自动启用；--spec-draft-n-max 限验证宽度。
   nohup "$LLAMA_BIN" -m "$m" \
-    --ple /home/jiang/models/qwen4-gsq-iq3s/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf \
+    --ple "$SMALL_PLE" \
     --host 0.0.0.0 --port "$LLAMA_PORT" --alias small \
     -ngl 99 -np 1 -c "$SMALL_CTX" -fa on \
     -ctk sjkvarn4 -ctv sjkvarn4 --spec-draft-n-max 2 --jinja --metrics \
