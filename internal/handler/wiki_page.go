@@ -524,6 +524,69 @@ func (h *WikiPageHandler) GetPage(c *gin.Context) {
 	c.JSON(http.StatusOK, types.WikiPageDetail{WikiPage: page, InLinkTitles: titles})
 }
 
+// GetCitationSource godoc
+// @Summary      Resolve a wiki inline citation
+// @Description  Resolves the nth inline [第N页] marker (or an explicit doc_id+page pair) on a wiki page to its source document, page, chunks and locator evidence. Documents outside the page's sources are rejected.
+// @Tags         Wiki
+// @Produce      json
+// @Param        kb_id   path   string  true   "Knowledge base ID"
+// @Param        slug    path   string  true   "Page slug"
+// @Param        index   query  int     false  "Zero-based citation index in the page sidecar"
+// @Param        doc_id  query  string  false  "Source document ID"
+// @Param        page    query  int     false  "1-based PDF page (with doc_id)"
+// @Success      200  {object}  types.WikiPageCitationSource
+// @Failure      400  {object}  errors.AppError
+// @Failure      404  {object}  errors.AppError
+// @Security     Bearer
+// @Router       /knowledgebase/{kb_id}/wiki/sources/{slug} [get]
+func (h *WikiPageHandler) GetCitationSource(c *gin.Context) {
+	kbID, _, err := h.validateWikiKB(c)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	slug := getSlugParam(c)
+	if slug == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Page slug is required"})
+		return
+	}
+
+	var req types.WikiPageCitationSourceRequest
+	if raw := strings.TrimSpace(c.Query("index")); raw != "" {
+		index, convErr := strconv.Atoi(raw)
+		if convErr != nil || index < 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid index"})
+			return
+		}
+		req.HasIndex = true
+		req.Index = index
+	} else if docID := strings.TrimSpace(c.Query("doc_id")); docID != "" {
+		page, convErr := strconv.Atoi(strings.TrimSpace(c.Query("page")))
+		if convErr != nil || page <= 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid page"})
+			return
+		}
+		req.DocID = docID
+		req.Page = page
+	} else {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "index or doc_id and page are required"})
+		return
+	}
+
+	source, err := h.wikiService.ResolveCitationSource(c.Request.Context(), kbID, slug, req)
+	if err != nil {
+		switch {
+		case stderrors.Is(err, repository.ErrWikiPageNotFound),
+			stderrors.Is(err, service.ErrWikiCitationNotFound):
+			c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+		default:
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		}
+		return
+	}
+	c.JSON(http.StatusOK, source)
+}
+
 // UpdatePage godoc
 // @Summary      Update a wiki page
 // @Description  Partially update a wiki page by slug. Absent fields keep

@@ -52,6 +52,12 @@ type WikiPageService interface {
 	// GetPageBySlug retrieves a wiki page by its slug within a knowledge base.
 	GetPageBySlug(ctx context.Context, kbID string, slug string) (*types.WikiPage, error)
 
+	// ResolveCitationSource resolves one inline [第N页] citation chip on a page
+	// to its source document, page and locator evidence.
+	ResolveCitationSource(
+		ctx context.Context, kbID string, slug string, req types.WikiPageCitationSourceRequest,
+	) (*types.WikiPageCitationSource, error)
+
 	// RepairContentLinks rewrites dead [[slug]] references in content to their
 	// most likely live target (rewrite-only — never strips). Used by the agent
 	// write path to auto-correct LLM-mangled slugs (especially UUID-based

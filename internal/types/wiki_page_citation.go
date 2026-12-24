@@ -92,3 +92,25 @@ func (c WikiPageCitations) Clone() WikiPageCitations {
 	}
 	return out
 }
+
+// WikiPageCitationSource is the resolved link target for one inline citation
+// chip: the source document, page number, supporting chunks and the locators
+// the document preview uses to scroll and highlight the cited passage.
+type WikiPageCitationSource struct {
+	Slug     string         `json:"slug"`
+	Index    int            `json:"index"`
+	Page     int            `json:"page"`
+	DocID    string         `json:"doc_id"`
+	ChunkIDs []string       `json:"chunk_ids"`
+	Locators SourceLocators `json:"locators,omitempty"`
+	Quote    string         `json:"quote,omitempty"`
+}
+
+// WikiPageCitationSourceRequest selects a citation chip target on one page:
+// either by sidecar index (has_index=true) or by doc_id + page.
+type WikiPageCitationSourceRequest struct {
+	HasIndex bool
+	Index    int
+	DocID    string
+	Page     int
+}
