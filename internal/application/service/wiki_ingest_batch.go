@@ -835,9 +835,7 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
 				// "finalizing" until the housekeeping sweep marks it
 				// failed. The matching +1 was seeded by
 				// KnowledgePostProcess.SetFinalizing.
-				if progress == nil {
-					s.finalizeWikiSubtask(mapCtx, op.KnowledgeID, op.Attempt)
-				}
+				s.settleSkippedDocument(mapCtx, progress, op)
 			}
 			return nil
 		})

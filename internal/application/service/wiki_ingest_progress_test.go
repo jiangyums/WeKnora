@@ -1000,3 +1000,61 @@ func TestProcessWikiIngestDisabledWikiDoesNotScheduleFinalize(t *testing.T) {
 		require.NoError(t, svcNoTask.ProcessWikiIngest(ctx, task))
 	})
 }
+
+type settleSkippedCall struct {
+	claim    types.WikiProgressClaim
+	finalize bool
+	discard  bool
+}
+
+type settleSkippedStubRepo struct {
+	interfaces.WikiIngestProgressRepository
+	calls chan settleSkippedCall
+}
+
+func (r *settleSkippedStubRepo) SettleWikiIngestClaim(
+	ctx context.Context, claim types.WikiProgressClaim, finalize, discard bool,
+) (bool, error) {
+	r.calls <- settleSkippedCall{claim: claim, finalize: finalize, discard: discard}
+	return true, nil
+}
+
+func TestSettleSkippedDocument(t *testing.T) {
+	op := WikiPendingOp{dbID: 42, KnowledgeID: "doc-1", Attempt: 1}
+	claim := types.WikiProgressClaim{
+		PendingOpID: 42, KnowledgeID: "doc-1", Op: WikiOpIngest, Attempt: 1,
+	}
+
+	t.Run("durable claim is settled with finalize and discard", func(t *testing.T) {
+		calls := make(chan settleSkippedCall, 1)
+		b := &wikiProgressBatch{
+			claims: map[int64]types.WikiProgressClaim{42: claim},
+			repo:  &settleSkippedStubRepo{calls: calls},
+		}
+		s := &wikiIngestService{}
+		s.settleSkippedDocument(context.Background(), b, op)
+		select {
+		case call := <-calls:
+			require.Equal(t, claim, call.claim)
+			require.True(t, call.finalize)
+			require.True(t, call.discard)
+		default:
+			t.Fatal("SettleWikiIngestClaim was not called")
+		}
+	})
+
+	t.Run("unknown claim is not settled", func(t *testing.T) {
+		calls := make(chan settleSkippedCall, 1)
+		b := &wikiProgressBatch{
+			claims: map[int64]types.WikiProgressClaim{},
+			repo:  &settleSkippedStubRepo{calls: calls},
+		}
+		s := &wikiIngestService{}
+		s.settleSkippedDocument(context.Background(), b, op)
+		select {
+		case call := <-calls:
+			t.Fatalf("unexpected settle: %+v", call)
+		default:
+		}
+	})
+}

@@ -1460,6 +1460,28 @@ func (s *wikiIngestService) finalizeWikiSubtask(ctx context.Context, knowledgeID
 	finalizeSubtaskDetached(ctx, s.knowledgeRepo, knowledgeID, "wiki", nil, superseded, true, attempt)
 }
 
+// settleSkippedDocument releases a document that mapOneDocument skipped at a
+// terminal, non-retryable state (knowledge deleted / no chunks / insufficient
+// text). It produced no pages, so nothing else in the pipeline will ever
+// consume it: without an explicit settle the durable claim stays claimed, and
+// every stage-handoff delivery re-claims the op until the retry budget burns
+// out and dead-letters a document that can never produce pages.
+func (s *wikiIngestService) settleSkippedDocument(
+	ctx context.Context, progress *wikiProgressBatch, op WikiPendingOp,
+) {
+	if progress == nil {
+		s.finalizeWikiSubtask(ctx, op.KnowledgeID, op.Attempt)
+		return
+	}
+	claim, ok := progress.claims[op.dbID]
+	if !ok {
+		return
+	}
+	if _, err := progress.repo.SettleWikiIngestClaim(ctx, claim, true, true); err != nil {
+		logger.Warnf(ctx, "wiki ingest: failed to settle skipped op %s: %v", op.KnowledgeID, err)
+	}
+}
+
 // requeueFailedOps records in-batch failures.
 //
 // For each failed op:
