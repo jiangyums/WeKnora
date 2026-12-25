@@ -235,3 +235,11 @@ RefileWikiRootPages(ctx, kbID string, tenantID uint64, req {cursor, limit, dryRu
 - **死引用（D）**：按决策保留不动。
 
 **验收**：`entity/ertuan` 215/215 有页码、`concept/jiceng-dangzuzhi` 450/450、全库 live chunk 无 locator=0；app/UI 均健康。提交 `2551c9469`+`bf541481b`，222 部署完成。
+
+## 9. 空文本文档死信修复 + 扫描件重解析（2026-12-25 完成）
+
+**问题**：`20世纪50年代女兵进疆与新疆稳定.pdf`（4 页扫描件+OCR 层）上传时未带 mineru_cloud 覆盖项，docreader 按设计丢弃整页图的 OCR 文字层（防乱码），Go 侧 VLM 未启用 → chunk 只有图片链接（270 字符）→ `mapOneDocument` 在 `hasSufficientTextContent` 处跳过 → durable claim 未结算，stage handoff 每 10s 重投，10 次后死信（`failed, attempts=10`）。
+
+**修复**：
+- **代码**：`settleSkippedDocument`（`wiki_ingest.go`）——终态跳过（deleted/no chunks/insufficient text）立即 `SettleWikiIngestClaim(finalize=true, discard=true)`，不再无限交接直到死信；`progress==nil` 保留原 finalizing drain。单测 `TestSettleSkippedDocument`。提交 `82b78e2c6`，222 已部署。
+- **数据**：该书经 `POST /knowledge/{id}/reparse`（mineru_cloud + pdf_force_scanned=true）重解析：14 chunk（13 有文字+精确 locator），OCR 文本干净；wiki 摄取 completed 24/24 页（王震、陶峙岳、女兵婚姻问题、屯垦戍边等 18 页引用该书），摘要页+出处 sidecar+行内 `[第N页]` 齐全；引用 59/59 全有页码。
