@@ -277,6 +277,9 @@ func (s *ImageMultimodalService) Handle(ctx context.Context, task *asynq.Task) (
 			if handleErr != nil {
 				logger.Warnf(ctx, "[ImageMultimodal] Terminal image failure for %s, image %d: %v",
 					payload.KnowledgeID, payload.ImageIndex, handleErr)
+				// Keep the failure visible: the document's final promotion flips
+				// to failed instead of completed once every slot drains.
+				recordSubtaskFailure(ctx, s.knowledgeRepo, payload.KnowledgeID, "multimodal", handleErr)
 			}
 			if err := s.checkAndFinalizeAllImages(ctx, payload); err != nil {
 				// A permanent image error must not make a failed queue

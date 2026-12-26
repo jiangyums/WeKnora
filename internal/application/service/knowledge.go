@@ -274,9 +274,32 @@ func finalizeSubtaskDetached(
 	if !willDrain {
 		return
 	}
+	// A terminal failure must stay visible: record it before the slot release
+	// so the last promotion (this one or a later sibling's) turns the document
+	// failed instead of completed.
+	if retErr != nil {
+		recordSubtaskFailure(ctx, repo, knowledgeID, source, retErr)
+	}
 	if err := releaseSubtaskSlot(ctx, repo, knowledgeID, parseAttempt); err != nil {
 		logger.Errorf(ctx, "finalize subtask decrement failed source=%s knowledge=%s err=%v; "+
 			"row will be left to the housekeeping sweep", source, knowledgeID, err)
+	}
+}
+
+// recordSubtaskFailure durably marks one enrichment subtask's terminal failure
+// on the document, with a detached context like the slot release. Best-effort:
+// a lost marker degrades to a completed document, never to a stuck one.
+func recordSubtaskFailure(
+	ctx context.Context, repo interfaces.KnowledgeRepository, knowledgeID, source string, cause error,
+) {
+	if repo == nil || knowledgeID == "" || cause == nil {
+		return
+	}
+	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finalizeSubtaskDetachedTimeout)
+	defer cancel()
+	if !repo.RecordSubtaskFailure(dctx, knowledgeID, source+": "+cause.Error()) {
+		logger.Warnf(ctx, "subtask failure marker lost source=%s knowledge=%s err=%v",
+			source, knowledgeID, cause)
 	}
 }
 

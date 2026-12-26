@@ -134,6 +134,80 @@ func insertKnowledgeWithStatus(t *testing.T, db *gorm.DB, status string, deleted
 	return id
 }
 
+// TestFinalizeSubtask_FailureMarkerPromotesFailed 终态失败的富化子任务必须让文档显示失败：
+// 标记存在时最后一次结算晋升为 failed 并保留原因，而不是 completed。
+func TestFinalizeSubtask_FailureMarkerPromotesFailed(t *testing.T) {
+	db := setupKnowledgeTestDB(t)
+	repo := NewKnowledgeRepository(db).(*knowledgeRepository)
+	ctx := context.Background()
+
+	id := insertProcessingKnowledge(t, db)
+	transitioned, err := repo.SetFinalizing(ctx, id, 1, 0)
+	require.NoError(t, err)
+	require.True(t, transitioned)
+
+	require.True(t, repo.RecordSubtaskFailure(ctx, id, "summary: model returned empty output"))
+	_, promoted, err := repo.FinalizeSubtask(ctx, id, 0)
+	require.NoError(t, err)
+	require.True(t, promoted)
+
+	status, count := reloadKnowledgeRow(t, db, id)
+	assert.Equal(t, types.ParseStatusFailed, status)
+	assert.Equal(t, 0, count)
+	assert.Equal(t, "summary: model returned empty output", reloadKnowledgeErrorMessage(t, db, id))
+}
+
+// TestSetFinalizingPreservesFailureMarker 处理阶段的失败标记（如多模态）必须
+// 存活到 finalizing，否则最后一次晋升会把它当成成功。
+func TestSetFinalizingPreservesFailureMarker(t *testing.T) {
+	db := setupKnowledgeTestDB(t)
+	repo := NewKnowledgeRepository(db).(*knowledgeRepository)
+	ctx := context.Background()
+
+	id := insertProcessingKnowledge(t, db)
+	require.True(t, repo.RecordSubtaskFailure(ctx, id, "multimodal: vlm timeout"))
+	transitioned, err := repo.SetFinalizing(ctx, id, 2, 0)
+	require.NoError(t, err)
+	require.True(t, transitioned)
+	assert.Equal(t, "multimodal: vlm timeout", reloadKnowledgeErrorMessage(t, db, id))
+}
+
+// TestCompleteProcessingWithoutSubtasksHonorsFailureMarker 零富化子任务路径
+// 同样不能把失败标记覆盖成 completed。
+func TestCompleteProcessingWithoutSubtasksHonorsFailureMarker(t *testing.T) {
+	db := setupKnowledgeTestDB(t)
+	repo := NewKnowledgeRepository(db).(*knowledgeRepository)
+	ctx := context.Background()
+
+	id := insertProcessingKnowledge(t, db)
+	require.True(t, repo.RecordSubtaskFailure(ctx, id, "multimodal: vlm timeout"))
+	completed, err := repo.CompleteProcessingWithoutSubtasks(ctx, id, 0)
+	require.NoError(t, err)
+	require.True(t, completed)
+
+	status, _ := reloadKnowledgeRow(t, db, id)
+	assert.Equal(t, types.ParseStatusFailed, status)
+	assert.Equal(t, "multimodal: vlm timeout", reloadKnowledgeErrorMessage(t, db, id))
+}
+
+// TestRecordSubtaskFailureIsFirstWriterWins 并发失败只保留首个原因，且不影响
+// 正常完成的文档。
+func TestRecordSubtaskFailureIsFirstWriterWins(t *testing.T) {
+	db := setupKnowledgeTestDB(t)
+	repo := NewKnowledgeRepository(db).(*knowledgeRepository)
+	ctx := context.Background()
+
+	id := insertProcessingKnowledge(t, db)
+	require.True(t, repo.RecordSubtaskFailure(ctx, id, "summary: first"))
+	assert.False(t, repo.RecordSubtaskFailure(ctx, id, "graph: second"))
+	assert.Equal(t, "summary: first", reloadKnowledgeErrorMessage(t, db, id))
+
+	// A completed row is out of scope: the marker must not resurrect a
+	// finished document (only a fresh attempt may).
+	doneID := insertKnowledgeWithStatus(t, db, types.ParseStatusCompleted, false)
+	assert.False(t, repo.RecordSubtaskFailure(ctx, doneID, "summary: late"))
+}
+
 // TestFinalizeSubtask_Concurrent_ExactlyOnePromote spawns N goroutines that
 // each call FinalizeSubtask after SetFinalizing(N), and asserts:
 //   - the counter ends at zero,

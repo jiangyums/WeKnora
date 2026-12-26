@@ -345,6 +345,11 @@ type KnowledgeRepository interface {
 	// row, and any error. Positive attempt values exclude superseded tasks;
 	// zero retains the behavior of tasks without attempt tracking.
 	FinalizeSubtask(ctx context.Context, id string, attempt int) (int, bool, error)
+	// RecordSubtaskFailure durably records one enrichment subtask's terminal
+	// failure on a document that is still being processed, so the final
+	// promotion surfaces failed instead of completed. Guarded on an in-flight
+	// status and an empty message: the first failure wins.
+	RecordSubtaskFailure(ctx context.Context, id, reason string) bool
 	// MarkWikiIngestFailed flips a just-promoted document (completed, zero
 	// pending subtasks) to failed when its Wiki build ended terminally. The
 	// guard keeps a concurrent reparse/cancel from being overwritten; returns
