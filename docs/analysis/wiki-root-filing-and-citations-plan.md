@@ -236,6 +236,18 @@ RefileWikiRootPages(ctx, kbID string, tenantID uint64, req {cursor, limit, dryRu
 
 **验收**：`entity/ertuan` 215/215 有页码、`concept/jiceng-dangzuzhi` 450/450、全库 live chunk 无 locator=0；app/UI 均健康。提交 `2551c9469`+`bf541481b`，222 部署完成。
 
+## 10. 失败任务显示修复（2026-12-26 完成）
+
+**问题**：Wiki 终态失败（死信/停止）结算时 `finalizeSubtask` 仍把文档晋升为 `completed` 并清空 `error_message`——文件列表把 Wiki 生成失败的文档显示为「已完成」，用户无从发现（既有测试 `terminal_discard` 断言了此旧行为）。aa571ce0 事故即为该场景。
+
+**修复**（提交 `719ab7504`+`ee31fb28d`，222 已部署）：
+- `settleWikiClaim`：终态失败（reason 非空）且本次晋升为最后一槽时，事务内把刚晋升的行改回 `failed`，`error_message=types.WikiIngestFailurePrefix+reason`（守卫 completed+零 pending，重解析并发安全）。
+- Lite 路径：`finalizeWikiSubtaskTerminal` + `KnowledgeRepository.MarkWikiIngestFailed` 同样标记。
+- 恢复入口：`retryWikiDocument` 接受 `failed`-with-prefix 状态（内容/索引完好，重试 Wiki 即可；原有 chunks/index 校验不变），成功重试后 finalizeSubtask 正常晋升 completed。
+- 回归测试：`TestWikiProgressTerminalFailureMarksDocumentFailed`（SQLite+PG 双方言）；4 个旧测试从「断言 completed」更新为「断言 failed」。
+
+**审计其余入口**：`WikiDocumentRecovery` 面板、`DocumentProgress` 系统页 wiki 列本就显示 failed（无需改）；`ingestion_status` 现随 parse_status 显示 failed。**遗留发现**：摘要（summary）终态失败仍会以 completed 结束（summary_status=failed 仅在 API 暴露，文件卡片不显示），待定是否同样处理。
+
 ## 9. 空文本文档死信修复 + 扫描件重解析（2026-12-25 完成）
 
 **问题**：`20世纪50年代女兵进疆与新疆稳定.pdf`（4 页扫描件+OCR 层）上传时未带 mineru_cloud 覆盖项，docreader 按设计丢弃整页图的 OCR 文字层（防乱码），Go 侧 VLM 未启用 → chunk 只有图片链接（270 字符）→ `mapOneDocument` 在 `hasSufficientTextContent` 处跳过 → durable claim 未结算，stage handoff 每 10s 重投，10 次后死信（`failed, attempts=10`）。
