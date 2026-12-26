@@ -248,6 +248,15 @@ func (r *graphReleaseCounter) FinalizeSubtask(context.Context, string, int) (int
 	return 0, false, nil
 }
 
+// RecordSubtaskFailure satisfies the KnowledgeRepository interface that
+// graphReleaseCounter embeds as a nil pointer: finalizeSubtaskDetached calls
+// it on the final failed attempt, and the promoted method would otherwise
+// dereference the nil embed. The counter only tracks releases, so a no-op is
+// correct here.
+func (r *graphReleaseCounter) RecordSubtaskFailure(context.Context, string, string) bool {
+	return false
+}
+
 type cancelGraphQueue struct {
 	wikiEnqueueFailureTaskQueue
 	cancel          context.CancelFunc
