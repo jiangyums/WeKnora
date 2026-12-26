@@ -286,6 +286,16 @@ func finalizeSubtaskDetached(
 	}
 }
 
+// subtaskFailureRecorder is the capability recordSubtaskFailure needs. It is
+// deliberately NOT part of interfaces.KnowledgeRepository: enrichment handlers
+// hold that interface, and most test doubles embed it as a nil pointer, so a
+// method promoted through the interface would dereference nil when a handler
+// finishes on a failed final attempt. The concrete repository always
+// implements it; anything else (test doubles) is skipped rather than panicking.
+type subtaskFailureRecorder interface {
+	RecordSubtaskFailure(ctx context.Context, id, reason string) bool
+}
+
 // recordSubtaskFailure durably marks one enrichment subtask's terminal failure
 // on the document, with a detached context like the slot release. Best-effort:
 // a lost marker degrades to a completed document, never to a stuck one.
@@ -295,9 +305,14 @@ func recordSubtaskFailure(
 	if repo == nil || knowledgeID == "" || cause == nil {
 		return
 	}
+	recorder, ok := repo.(subtaskFailureRecorder)
+	if !ok {
+		// Test doubles that embed the interface skip the durable marker.
+		return
+	}
 	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finalizeSubtaskDetachedTimeout)
 	defer cancel()
-	if !repo.RecordSubtaskFailure(dctx, knowledgeID, source+": "+cause.Error()) {
+	if !recorder.RecordSubtaskFailure(dctx, knowledgeID, source+": "+cause.Error()) {
 		logger.Warnf(ctx, "subtask failure marker lost source=%s knowledge=%s err=%v",
 			source, knowledgeID, cause)
 	}

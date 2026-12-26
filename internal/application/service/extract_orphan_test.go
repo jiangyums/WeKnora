@@ -29,10 +29,6 @@ func (r *extractOrphanKnowledgeRepo) FinalizeSubtask(context.Context, string, in
 	return 0, false, nil
 }
 
-func (r *extractOrphanKnowledgeRepo) RecordSubtaskFailure(context.Context, string, string) bool {
-	return false
-}
-
 type extractOrphanChunkRepo struct {
 	interfaces.ChunkRepository
 	err   error

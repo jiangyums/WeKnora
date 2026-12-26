@@ -48,6 +48,15 @@ type knowledgeRepository struct {
 	db *gorm.DB
 }
 
+// RecordSubtaskFailure is consumed by the service through a capability
+// assertion (it is intentionally not part of interfaces.KnowledgeRepository, so
+// nil-embedded test doubles do not panic on it). Assert it here so removing the
+// method from the concrete type fails the build instead of silently disabling
+// the enrichment-failure marker in production.
+var _ interface {
+	RecordSubtaskFailure(ctx context.Context, id, reason string) bool
+} = (*knowledgeRepository)(nil)
+
 // NewKnowledgeRepository creates a new knowledge repository
 func NewKnowledgeRepository(db *gorm.DB) interfaces.KnowledgeRepository {
 	return &knowledgeRepository{db: db}
