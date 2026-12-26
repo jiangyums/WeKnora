@@ -246,7 +246,21 @@ RefileWikiRootPages(ctx, kbID string, tenantID uint64, req {cursor, limit, dryRu
 - 恢复入口：`retryWikiDocument` 接受 `failed`-with-prefix 状态（内容/索引完好，重试 Wiki 即可；原有 chunks/index 校验不变），成功重试后 finalizeSubtask 正常晋升 completed。
 - 回归测试：`TestWikiProgressTerminalFailureMarksDocumentFailed`（SQLite+PG 双方言）；4 个旧测试从「断言 completed」更新为「断言 failed」。
 
-**审计其余入口**：`WikiDocumentRecovery` 面板、`DocumentProgress` 系统页 wiki 列本就显示 failed（无需改）；`ingestion_status` 现随 parse_status 显示 failed。**遗留发现**：摘要（summary）终态失败仍会以 completed 结束（summary_status=failed 仅在 API 暴露，文件卡片不显示），待定是否同样处理。
+**审计其余入口**：`WikiDocumentRecovery` 面板、`DocumentProgress` 系统页 wiki 列本就显示 failed（无需改）；`ingestion_status` 现随 parse_status 显示 failed。
+
+### 10.1 富化子任务终态失败也显示为失败（2026-12-27 完成）
+
+**问题**：摘要 / 图谱 chunk·batch / 问题生成 / 多模态等富化子任务的终态失败，其错误只落在 span/结果里，`finalizeSubtask` 最后一次晋升仍写成 `completed` 并清空 `error_message`，文件卡片显示「已完成」（即上节的「遗留发现」）。
+
+**机制**（提交 `9ad63d1e8`+`e1e7dc0e8`+`54ef3e9e0`，222 已部署）：
+- 终态失败时在槽释放前把原因持久化为 `error_message=types.EnrichmentFailurePrefix+<source>: <err>`（`RecordSubtaskFailure`，守卫 processing/finalizing + 空消息，首个失败胜出）。只在「最后一次 asynq 尝试且本次会 drain」时写，可重试的中间失败不写。
+- 晋升（`finalizeSubtask` / `CompleteProcessingWithoutSubtasks`）用 `CASE WHEN error_message LIKE 'Enrichment failed: %'` 决定 failed/completed 并保留原因；`SetFinalizing` 保留该标记、清除其它陈旧 error_message。仅前缀命中，故不影响既有「清理陈旧错误」语义与 Wiki 的独立标记。
+- `RecordSubtaskFailure` **不进** `interfaces.KnowledgeRepository`，而由 `recordSubtaskFailure` 对具体仓库做能力断言（`subtaskFailureRecorder`）——富化 handler 持有该接口、大量测试替身以 nil 内嵌，直接提升方法会 nil panic；具体 `*knowledgeRepository` 实现并由编译期断言守护。
+- 回归测试：`TestFinalizeSubtask_FailureMarkerPromotesFailed`、`TestSetFinalizingPreservesFailureMarker`、`TestCompleteProcessingWithoutSubtasksHonorsFailureMarker`、`TestRecordSubtaskFailureIsFirstWriterWins`（SQLite+PG）；`TestWikiProgressSettlementPromotionFailureRollsBack` 改为按 `processed_at` 识别晋升 UPDATE。
+
+**UI 可见性**：失败卡片点「查看追踪」，`knowledgeSpansLastError` 优先展示失败 span 的 code/message，无 span 时回退展示文档 `error_message`，即能看到具体原因；无需前端改动。
+
+**零回归**：repository 包全绿；service 包仅剩既有环境性失败（6 个已知 Wiki 测试 + `TestSentAttachment…`/`TestPostprocessJSONFallback`/`TestKnowledgePostProcessOptionalSummary`/`TestUserMachineReclaim…`/`TestFollowUpRecheck…`/`TestProcessWikiIngestProgressRateLimit…`，均在父提交 `ea0adedc6` 上同样失败）。
 
 ## 9. 空文本文档死信修复 + 扫描件重解析（2026-12-25 完成）
 
