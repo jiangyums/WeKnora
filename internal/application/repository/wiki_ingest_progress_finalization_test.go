@@ -141,8 +141,8 @@ func TestWikiProgressSettlementPromotionFailureRollsBack(t *testing.T) {
 	})
 }
 
-// TestWikiProgressTerminalFailureMarksDocumentFailed ÖÕÌ¬Ê§°Ü²»ÄÜÏÔÊ¾ÎªÒÑÍê³É£º
-// ËÀĞÅ½áËã±ØĞë°Ñ¸Õ½úÉıµÄÎÄµµ¸Ä»Ø failed ²¢´øÉÏÊ§°ÜÔ­Òò¡£
+// TestWikiProgressTerminalFailureMarksDocumentFailed ç»ˆæ€å¤±è´¥ä¸èƒ½æ˜¾ç¤ºä¸ºå·²å®Œæˆï¼š
+// æ­»ä¿¡ç»“ç®—å¿…é¡»æŠŠåˆšæ™‹å‡çš„æ–‡æ¡£æ”¹å› failed å¹¶å¸¦ä¸Šå¤±è´¥åŸå› ã€‚
 func TestWikiProgressTerminalFailureMarksDocumentFailed(t *testing.T) {
 	forWikiProgressDialects(t, func(t *testing.T, db *gorm.DB) {
 		claim := prepareWikiFinalSlot(t, db, 1)
