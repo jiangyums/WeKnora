@@ -174,3 +174,37 @@ func TestWikiProgressTerminalFailureMarksDocumentFailed(t *testing.T) {
 		require.Equal(t, 0, state.Count)
 	})
 }
+
+// TestEnrichmentFailureMarkerPromotesFailedDialects 在 SQLite 与真实 PostgreSQL
+// 上跑同一事务语义：带 EnrichmentFailurePrefix 的失败标记在最后一次晋升时把
+// 文档改为 failed 并保留原因；晋升后计数归零。
+func TestEnrichmentFailureMarkerPromotesFailedDialects(t *testing.T) {
+	forWikiProgressDialects(t, func(t *testing.T, db *gorm.DB) {
+		ctx := context.Background()
+		const id = "doc-enrich"
+		require.NoError(t, db.Exec("INSERT INTO knowledges (id, tenant_id, knowledge_base_id, "+
+			"parse_status, pending_subtasks_count) VALUES (?, 1, 'kb', 'processing', 0)", id).Error)
+		repo := NewKnowledgeRepository(db).(*knowledgeRepository)
+		// Marker is written while the row is still processing (e.g. multimodal
+		// failing before the finalizing handoff).
+		require.True(t, repo.RecordSubtaskFailure(ctx, id, "summary: model returned empty output"))
+		transitioned, err := repo.SetFinalizing(ctx, id, 0, 0)
+		require.NoError(t, err)
+		require.True(t, transitioned)
+		_, promoted, err := repo.FinalizeSubtask(ctx, id, 0)
+		require.NoError(t, err)
+		require.True(t, promoted)
+
+		var got struct {
+			ParseStatus  string
+			ErrorMessage string
+			Count        int
+		}
+		require.NoError(t, db.Raw("SELECT parse_status, error_message, "+
+			"pending_subtasks_count AS count FROM knowledges WHERE id = ?", id).Scan(&got).Error)
+		require.Equal(t, types.ParseStatusFailed, got.ParseStatus)
+		require.Equal(t,
+			types.EnrichmentFailurePrefix+"summary: model returned empty output", got.ErrorMessage)
+		require.Equal(t, 0, got.Count)
+	})
+}
