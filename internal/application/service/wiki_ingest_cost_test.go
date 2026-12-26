@@ -212,7 +212,9 @@ func retryCostDocument(t *testing.T, db *gorm.DB, status string) {
 	require.NoError(t, err)
 	require.Len(t, list.Documents, 1)
 	require.EqualValues(t, 1, list.FailedTotal)
-	require.Equal(t, "completed", list.Documents[0].ParseStatus)
+	// 终态失败的 Wiki 生成必须把文档标记为 failed（不能显示已完成）：
+	// 恢复入口接受这个状态，内容与索引完好，重试 Wiki 即可。
+	require.Equal(t, "failed", list.Documents[0].ParseStatus)
 	if status == "partial" {
 		require.Positive(t, list.Documents[0].PagesDone)
 	}
