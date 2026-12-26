@@ -154,7 +154,8 @@ func TestFinalizeSubtask_FailureMarkerPromotesFailed(t *testing.T) {
 	status, count := reloadKnowledgeRow(t, db, id)
 	assert.Equal(t, types.ParseStatusFailed, status)
 	assert.Equal(t, 0, count)
-	assert.Equal(t, "summary: model returned empty output", reloadKnowledgeErrorMessage(t, db, id))
+	assert.Equal(t, types.EnrichmentFailurePrefix+"summary: model returned empty output",
+		reloadKnowledgeErrorMessage(t, db, id))
 }
 
 // TestSetFinalizingPreservesFailureMarker 处理阶段的失败标记（如多模态）必须
@@ -169,7 +170,8 @@ func TestSetFinalizingPreservesFailureMarker(t *testing.T) {
 	transitioned, err := repo.SetFinalizing(ctx, id, 2, 0)
 	require.NoError(t, err)
 	require.True(t, transitioned)
-	assert.Equal(t, "multimodal: vlm timeout", reloadKnowledgeErrorMessage(t, db, id))
+	assert.Equal(t, types.EnrichmentFailurePrefix+"multimodal: vlm timeout",
+		reloadKnowledgeErrorMessage(t, db, id))
 }
 
 // TestCompleteProcessingWithoutSubtasksHonorsFailureMarker 零富化子任务路径
@@ -187,7 +189,8 @@ func TestCompleteProcessingWithoutSubtasksHonorsFailureMarker(t *testing.T) {
 
 	status, _ := reloadKnowledgeRow(t, db, id)
 	assert.Equal(t, types.ParseStatusFailed, status)
-	assert.Equal(t, "multimodal: vlm timeout", reloadKnowledgeErrorMessage(t, db, id))
+	assert.Equal(t, types.EnrichmentFailurePrefix+"multimodal: vlm timeout",
+		reloadKnowledgeErrorMessage(t, db, id))
 }
 
 // TestRecordSubtaskFailureIsFirstWriterWins 并发失败只保留首个原因，且不影响
@@ -200,7 +203,7 @@ func TestRecordSubtaskFailureIsFirstWriterWins(t *testing.T) {
 	id := insertProcessingKnowledge(t, db)
 	require.True(t, repo.RecordSubtaskFailure(ctx, id, "summary: first"))
 	assert.False(t, repo.RecordSubtaskFailure(ctx, id, "graph: second"))
-	assert.Equal(t, "summary: first", reloadKnowledgeErrorMessage(t, db, id))
+	assert.Equal(t, types.EnrichmentFailurePrefix+"summary: first", reloadKnowledgeErrorMessage(t, db, id))
 
 	// A completed row is out of scope: the marker must not resurrect a
 	// finished document (only a fresh attempt may).

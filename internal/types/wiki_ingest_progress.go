@@ -19,6 +19,13 @@ const WikiSourceAttemptUnbound = -1
 // failure (rebuild the document first).
 const WikiIngestFailurePrefix = "Wiki ingest failed: "
 
+// EnrichmentFailurePrefix marks error_message written when a document's
+// enrichment subtask (summary / question / graph / multimodal) ended
+// terminally. Promotion turns a row carrying this prefix into failed instead
+// of completed; any other error_message is treated as stale and cleared, so
+// a previous attempt's error never fails a fresh one.
+const EnrichmentFailurePrefix = "Enrichment failed: "
+
 var (
 	// ErrWikiProgressOwnerGone 表示归属已失效或源文档已取消/删除，当前领取可不结算地清理。
 	ErrWikiProgressOwnerGone = errors.New("wiki progress owner gone")

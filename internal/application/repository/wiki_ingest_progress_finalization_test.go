@@ -119,8 +119,13 @@ func TestWikiProgressSettlementPromotionFailureRollsBack(t *testing.T) {
 		const callback = "wiki_final_slot_promotion_failure"
 		require.NoError(t, db.Callback().Update().Before("gorm:update").Register(callback, func(tx *gorm.DB) {
 			values, ok := tx.Statement.Dest.(map[string]interface{})
-			if ok && values["parse_status"] == types.ParseStatusCompleted {
-				_ = tx.AddError(errors.New("synthetic promotion failure"))
+			// The promotion UPDATE is the one that stamps processed_at; the
+			// decrement-only UPDATE leaves it out. Detect on that (parse_status
+			// is now a CASE expression, not a literal Completed constant).
+			if ok {
+				if _, isPromotion := values["processed_at"]; isPromotion {
+					_ = tx.AddError(errors.New("synthetic promotion failure"))
+				}
 			}
 		}))
 		t.Cleanup(func() { _ = db.Callback().Update().Remove(callback) })

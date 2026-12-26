@@ -800,13 +800,15 @@ func finalizeSubtask(db *gorm.DB, id string) (bool, error) {
 			// A durable subtask-failure marker makes the document fail instead
 			// of completing silently: a terminally-failed enrichment (summary,
 			// graph, question, multimodal, wiki) must be visible in the file
-			// list as 失败, not 已完成. Both SET expressions read the row's old
-			// value, so the marker survives only on the failed branch.
+			// list as 失败, not 已完成. Only the marker prefix counts; any other
+			// error_message is a stale value from an earlier attempt and is
+			// cleared on the completed branch.
 			"parse_status": gorm.Expr(
-				"CASE WHEN COALESCE(error_message,'') <> '' THEN ? ELSE ? END",
-				types.ParseStatusFailed, types.ParseStatusCompleted),
+				"CASE WHEN error_message LIKE ? THEN ? ELSE ? END",
+				types.EnrichmentFailurePrefix+"%", types.ParseStatusFailed, types.ParseStatusCompleted),
 			"error_message": gorm.Expr(
-				"CASE WHEN COALESCE(error_message,'') <> '' THEN error_message ELSE '' END"),
+				"CASE WHEN error_message LIKE ? THEN error_message ELSE '' END",
+				types.EnrichmentFailurePrefix+"%"),
 			"processed_at": now,
 			"updated_at":   now,
 		})
@@ -847,7 +849,7 @@ func (r *knowledgeRepository) RecordSubtaskFailure(ctx context.Context, id, reas
 		Where("id = ? AND parse_status IN ? AND COALESCE(error_message,'') = ''",
 			id, []string{types.ParseStatusProcessing, types.ParseStatusFinalizing}).
 		Updates(map[string]interface{}{
-			"error_message": reason,
+			"error_message": types.EnrichmentFailurePrefix + reason,
 			"updated_at":    now,
 		})
 	return res.Error == nil && res.RowsAffected > 0
@@ -877,10 +879,12 @@ func (r *knowledgeRepository) SetFinalizing(
 				"pending_subtasks_count": expectedSubtasks,
 				// Keep a terminal subtask-failure marker written during processing
 				// (e.g. multimodal) so the final promotion surfaces failed instead
-				// of completed. A fresh attempt already cleared the column in
-				// markKnowledgeProcessing, so an empty value stays empty.
-				"error_message": gorm.Expr("COALESCE(error_message,'')"),
-				"updated_at":    now,
+				// of completed; clear any other stale message from an earlier
+				// attempt.
+				"error_message": gorm.Expr(
+					"CASE WHEN error_message LIKE ? THEN error_message ELSE '' END",
+					types.EnrichmentFailurePrefix+"%"),
+				"updated_at": now,
 			})
 		return res.RowsAffected > 0, res.Error
 	})
@@ -900,12 +904,14 @@ func (r *knowledgeRepository) CompleteProcessingWithoutSubtasks(
 			Where("id = ? AND parse_status = ?", id, types.ParseStatusProcessing).
 			Updates(map[string]interface{}{
 				// A durable subtask-failure marker (e.g. multimodal) wins over the
-				// zero-enrichment success: the document must read failed.
+				// zero-enrichment success: the document must read failed. Other
+				// messages are stale and cleared like a normal completion.
 				"parse_status": gorm.Expr(
-					"CASE WHEN COALESCE(error_message,'') <> '' THEN ? ELSE ? END",
-					types.ParseStatusFailed, types.ParseStatusCompleted),
+					"CASE WHEN error_message LIKE ? THEN ? ELSE ? END",
+					types.EnrichmentFailurePrefix+"%", types.ParseStatusFailed, types.ParseStatusCompleted),
 				"error_message": gorm.Expr(
-					"CASE WHEN COALESCE(error_message,'') <> '' THEN error_message ELSE '' END"),
+					"CASE WHEN error_message LIKE ? THEN error_message ELSE '' END",
+					types.EnrichmentFailurePrefix+"%"),
 				"summary_status":         types.SummaryStatusNone,
 				"pending_subtasks_count": 0,
 				"processed_at":           now,
