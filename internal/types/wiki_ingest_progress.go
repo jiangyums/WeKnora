@@ -13,6 +13,12 @@ import (
 // WikiSourceAttemptUnbound 表示尚未读取 Map 前的源代次，仅允许首次读取计划。
 const WikiSourceAttemptUnbound = -1
 
+// WikiIngestFailurePrefix marks error_message written when a document's Wiki
+// build ended terminally. The recovery path uses it to tell a wiki-only
+// failure (content and indexes are fine, retry Wiki) apart from a parse
+// failure (rebuild the document first).
+const WikiIngestFailurePrefix = "Wiki ingest failed: "
+
 var (
 	// ErrWikiProgressOwnerGone 表示归属已失效或源文档已取消/删除，当前领取可不结算地清理。
 	ErrWikiProgressOwnerGone = errors.New("wiki progress owner gone")

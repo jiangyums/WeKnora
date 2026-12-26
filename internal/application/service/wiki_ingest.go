@@ -1488,7 +1488,7 @@ func (s *wikiIngestService) markWikiFailureBestEffort(
 		return false
 	}
 	res := s.knowledgeRepo.MarkWikiIngestFailed(ctx, knowledgeID,
-		"Wiki ingest failed: "+reason)
+		types.WikiIngestFailurePrefix+reason)
 	return res
 }
 

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/Tencent/WeKnora/internal/database/dialect"
 	"github.com/Tencent/WeKnora/internal/types"
@@ -163,6 +164,14 @@ func (r *wikiRecoveryRepository) RetryDocuments(
 	return requeued, nil
 }
 
+// isWikiIngestFailure reports whether a failed document failed only because
+// its Wiki build ended terminally: content chunks and indexes are intact, so
+// retrying Wiki (not reparsing the document) is the right recovery.
+func isWikiIngestFailure(kn types.Knowledge) bool {
+	return kn.ParseStatus == types.ParseStatusFailed &&
+		strings.HasPrefix(kn.ErrorMessage, types.WikiIngestFailurePrefix)
+}
+
 func retryWikiDocument(tx *gorm.DB, tenantID uint64, kbID, id string) (bool, error) {
 	// Lock the source row before checking its parse state and current attempt.
 	locked := tx.Model(&types.Knowledge{}).
@@ -178,7 +187,8 @@ func retryWikiDocument(tx *gorm.DB, tenantID uint64, kbID, id string) (bool, err
 	if err := tx.Where("tenant_id = ? AND id = ?", tenantID, id).Take(&kn).Error; err != nil {
 		return false, err
 	}
-	if kn.ParseStatus != types.ParseStatusCompleted && kn.ParseStatus != types.ParseStatusFinalizing {
+	if kn.ParseStatus != types.ParseStatusCompleted && kn.ParseStatus != types.ParseStatusFinalizing &&
+		!isWikiIngestFailure(kn) {
 		return false, fmt.Errorf("%w: source ingestion must finish before retrying Wiki", ErrWikiRecoveryNotReady)
 	}
 	var pending int64

@@ -1012,7 +1012,7 @@ func markParseFailedAfterWikiFailure(tx *gorm.DB, claim types.WikiProgressClaim,
 			claim.KnowledgeID, claim.TenantID, types.ParseStatusCompleted).
 		Updates(map[string]interface{}{
 			"parse_status":  types.ParseStatusFailed,
-			"error_message": "Wiki ingest failed: " + reason,
+			"error_message": types.WikiIngestFailurePrefix + reason,
 			"updated_at":    now,
 		})
 	return res.Error
