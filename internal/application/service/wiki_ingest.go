@@ -1460,6 +1460,38 @@ func (s *wikiIngestService) finalizeWikiSubtask(ctx context.Context, knowledgeID
 	finalizeSubtaskDetached(ctx, s.knowledgeRepo, knowledgeID, "wiki", nil, superseded, true, attempt)
 }
 
+// finalizeWikiSubtaskTerminal releases the slot for a Wiki op that just hit
+// its terminal failure (dead-letter after the retry budget). Besides the
+// drain it marks the document failed, so a Lite-mode document whose Wiki
+// build died does not sit there as "completed". The mark is best-effort:
+// the drain runs detached, so a promote racing the mark can leave the row
+// completed — the durable progress path settles failure and promotion in
+// one transaction, which is the deployment that matters.
+func (s *wikiIngestService) finalizeWikiSubtaskTerminal(
+	ctx context.Context, knowledgeID string, attempt int, reason string,
+) {
+	s.finalizeWikiSubtask(ctx, knowledgeID, attempt)
+	marked := s.markWikiFailureBestEffort(ctx, knowledgeID, reason)
+	if !marked {
+		logger.Warnf(ctx,
+			"wiki ingest: doc %s promoted before the failed mark landed; status may read completed", knowledgeID)
+	}
+}
+
+// markWikiFailureBestEffort flips completed → failed for one document.
+// A guard on parse_status='completed' keeps a concurrent reparse from
+// being overwritten; RowsAffected==0 means someone else already moved it.
+func (s *wikiIngestService) markWikiFailureBestEffort(
+	ctx context.Context, knowledgeID, reason string,
+) bool {
+	if s.knowledgeRepo == nil {
+		return false
+	}
+	res := s.knowledgeRepo.MarkWikiIngestFailed(ctx, knowledgeID,
+		"Wiki ingest failed: "+reason)
+	return res
+}
+
 // settleSkippedDocument releases a document that mapOneDocument skipped at a
 // terminal, non-retryable state (knowledge deleted / no chunks / insufficient
 // text). It produced no pages, so nothing else in the pipeline will ever
@@ -1538,7 +1570,8 @@ func (s *wikiIngestService) requeueFailedOps(ctx context.Context, payload WikiIn
 		// for deleted knowledge that has no counter to drain). The
 		// matching +1 was seeded by KnowledgePostProcess.SetFinalizing.
 		if op.Op == WikiOpIngest {
-			s.finalizeWikiSubtask(ctx, op.KnowledgeID, op.Attempt)
+			s.finalizeWikiSubtaskTerminal(ctx, op.KnowledgeID, op.Attempt,
+				fmt.Sprintf("dropped after %d failures", count))
 		}
 		logger.Warnf(ctx, "wiki ingest: dropping op %s (%s) after %d failures (limit %d)", op.KnowledgeID, op.DocTitle, count, wikiMaxFailRetries)
 		if s.deadLetterRepo != nil {

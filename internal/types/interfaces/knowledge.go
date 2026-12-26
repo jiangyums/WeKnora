@@ -345,6 +345,11 @@ type KnowledgeRepository interface {
 	// row, and any error. Positive attempt values exclude superseded tasks;
 	// zero retains the behavior of tasks without attempt tracking.
 	FinalizeSubtask(ctx context.Context, id string, attempt int) (int, bool, error)
+	// MarkWikiIngestFailed flips a just-promoted document (completed, zero
+	// pending subtasks) to failed when its Wiki build ended terminally. The
+	// guard keeps a concurrent reparse/cancel from being overwritten; returns
+	// whether the row was updated.
+	MarkWikiIngestFailed(ctx context.Context, id, reason string) bool
 	// SetFinalizing atomically transitions a row from "processing" to
 	// "finalizing" and writes the initial pending_subtasks_count. Returns
 	// whether the transition took place (false when the row's parse_status

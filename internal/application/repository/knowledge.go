@@ -809,6 +809,22 @@ func finalizeSubtask(db *gorm.DB, id string) (bool, error) {
 	return promoted, nil
 }
 
+// MarkWikiIngestFailed flips a document that just promoted to completed
+// back to failed when its Wiki build ended terminally. The guard (completed,
+// zero pending) keeps a concurrent reparse/cancel from being overwritten.
+func (r *knowledgeRepository) MarkWikiIngestFailed(ctx context.Context, id, reason string) bool {
+	now := time.Now().UTC()
+	res := r.db.WithContext(ctx).Model(&types.Knowledge{}).
+		Where("id = ? AND parse_status = ? AND pending_subtasks_count = 0",
+			id, types.ParseStatusCompleted).
+		Updates(map[string]interface{}{
+			"parse_status":  types.ParseStatusFailed,
+			"error_message": reason,
+			"updated_at":    now,
+		})
+	return res.Error == nil && res.RowsAffected > 0
+}
+
 // SetFinalizing atomically transitions a row from 'processing' to
 // 'finalizing' and seeds pending_subtasks_count. Used by
 // KnowledgePostProcess.Handle as the single durable handoff between

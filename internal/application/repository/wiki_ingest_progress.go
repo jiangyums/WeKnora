@@ -966,8 +966,16 @@ func (r *taskPendingOpsRepository) settleWikiClaim(
 			// 两条 UPDATE 各自复制语句，保留归属限制，避免扣减条件污染状态晋升。
 			scoped := tx.Where("tenant_id = ? AND knowledge_base_id = ?", claim.TenantID, claim.KnowledgeBaseID).
 				Session(&gorm.Session{})
-			if _, err := finalizeSubtask(scoped, claim.KnowledgeID); err != nil {
+			promoted, err := finalizeSubtask(scoped, claim.KnowledgeID)
+			if err != nil {
 				return err
+			}
+			if promoted && reason != "" {
+				// 终态失败（死信/停止）不能晋升为"已完成"：文档必须显示失败，
+				// 否则文件列表把 Wiki 生成失败的文档当成正常完成，用户无从发现。
+				if err := markParseFailedAfterWikiFailure(tx, claim, reason); err != nil {
+					return err
+				}
 			}
 		}
 		// 只在“成功终态”清理 Map 续跑缓存：reason 非空表示失败归档
@@ -991,4 +999,21 @@ func (r *taskPendingOpsRepository) settleWikiClaim(
 		return false, err
 	}
 	return settled, nil
+}
+
+// markParseFailedAfterWikiFailure flips a just-promoted document to failed
+// when its Wiki build ended terminally. Guarded on completed + zero pending
+// so a concurrent reparse/cancel that already moved the row keeps its
+// state instead of being resurrected as a failure of a superseded attempt.
+func markParseFailedAfterWikiFailure(tx *gorm.DB, claim types.WikiProgressClaim, reason string) error {
+	now := time.Now().UTC()
+	res := tx.Model(&types.Knowledge{}).
+		Where("id = ? AND tenant_id = ? AND parse_status = ? AND pending_subtasks_count = 0",
+			claim.KnowledgeID, claim.TenantID, types.ParseStatusCompleted).
+		Updates(map[string]interface{}{
+			"parse_status":  types.ParseStatusFailed,
+			"error_message": "Wiki ingest failed: " + reason,
+			"updated_at":    now,
+		})
+	return res.Error
 }

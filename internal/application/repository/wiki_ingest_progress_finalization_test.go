@@ -140,3 +140,32 @@ func TestWikiProgressSettlementPromotionFailureRollsBack(t *testing.T) {
 		assertWikiFinalSlot(t, db, claim, 0, types.ParseStatusCompleted, 0)
 	})
 }
+
+// TestWikiProgressTerminalFailureMarksDocumentFailed 终态失败不能显示为已完成：
+// 死信结算必须把刚晋升的文档改回 failed 并带上失败原因。
+func TestWikiProgressTerminalFailureMarksDocumentFailed(t *testing.T) {
+	forWikiProgressDialects(t, func(t *testing.T, db *gorm.DB) {
+		claim := prepareWikiFinalSlot(t, db, 1)
+		require.NoError(t, db.Create(&types.WikiIngestResult{
+			KnowledgeID: claim.KnowledgeID, TenantID: claim.TenantID,
+			KnowledgeBaseID: claim.KnowledgeBaseID, SourceAttempt: claim.SourceAttempt,
+			PendingOpID: claim.PendingOpID, Status: "running", Attempts: 1,
+		}).Error)
+		settled, err := wikiProgressRepo(t, db).FailWikiIngestClaim(
+			context.Background(), claim, "Wiki retry limit reached during planning", nil,
+		)
+		require.NoError(t, err)
+		require.True(t, settled)
+		var state struct {
+			ParseStatus  string
+			ErrorMessage string
+			Count        int
+		}
+		require.NoError(t, db.Table("knowledges").
+			Select("parse_status, error_message, pending_subtasks_count AS count").
+			Where("id = ?", claim.KnowledgeID).Take(&state).Error)
+		require.Equal(t, types.ParseStatusFailed, state.ParseStatus)
+		require.Contains(t, state.ErrorMessage, "Wiki retry limit")
+		require.Equal(t, 0, state.Count)
+	})
+}
