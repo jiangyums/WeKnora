@@ -262,6 +262,24 @@ RefileWikiRootPages(ctx, kbID string, tenantID uint64, req {cursor, limit, dryRu
 
 **零回归**：repository 包全绿；service 包仅剩既有环境性失败（6 个已知 Wiki 测试 + `TestSentAttachment…`/`TestPostprocessJSONFallback`/`TestKnowledgePostProcessOptionalSummary`/`TestUserMachineReclaim…`/`TestFollowUpRecheck…`/`TestProcessWikiIngestProgressRateLimit…`，均在父提交 `ea0adedc6` 上同样失败）。
 
+### 10.2 「任务未完成文档却已完成」的防复发修复（2026-12-27 完成）
+
+**问题**：文档 `d032b510-…`（KB `30aca34a-…`）在 17:03:39 UTC 晋升 `completed` 时，Wiki 子任务仍在排队；随后 Wiki 槽被标 `cancelled/TASK_STALLED`，op `7794` 永久残留 `task_pending_ops`（`claimed_at` 停留在上次抢占），UI Wiki/Graph tab 一直转圈。
+
+**根因（事实链）**：
+1. 70 个槽 = 68 个 graph batch + 1 summary + 1 wiki。两次优雅重启取消了运行中的 graph batch；`extractGraphResilient` 在 ctx 取消后把截断 JSON 当作「不可解析」返回 `errGraphSkipped`，handler 随后 `return nil`，defer 按「成功」多释放了 3 次槽 → 第 70 次释放命中 `pending_subtasks_count=0` 把文档晋升 `completed`，而 Wiki 槽尚未释放（被 Sweep D 截杀，op 残留）。
+2. `claim` 过期（`wikiClaimLifetime`）只在 `ClaimBatch` 重新抢占时生效；文档已终态后 op 无人再消费，`GetStats` 的 `PendingCount` 也不看 `claimed_at`，于是转圈永不结束。
+
+**修复**（提交 `ed07c87bf`+`b980fdd42`，222 已部署，迁移 151→152）：
+- **槽位幂等**：新表 `knowledge_subtask_slots(knowledge_id, attempt, slot_key)`（versioned `000152` / sqlite `000065`），`FinalizeSubtaskSlot` 在同事务内先 `ON CONFLICT DO NOTHING` 插入槽位，仅插入成功才递减；`FinalizeSubtask` 保持旧语义。`releaseSubtaskSlot` 以 `source` 作槽位键（`graph_batch[N]`、`graph_chunk[N]`、`question_batch[N]`、`question_legacy`、`summary`、`shortfall[i]`、`wiki:<PendingOpID>`）。Wiki 键按 op 而非 attempt，保证 `/wiki/retry`（复用 attempt、新 op）能释放新槽。`SetFinalizing`/`SeedKnowledgeFinalizingWithPendingOp` 播种时清理旧 attempt 槽位。
+- **取消不再伪造成功**：`extractGraphResilient` 在模型调用失败后/半拆重试后先判 `ctx.Err()`，取消直接返回错误，不落到 `errGraphSkipped`；这一层与槽位幂等互为双保险。
+- **不再永久转圈**：`GetStats` 用能力接口 `PendingCountExcludingStale`（`claimed_at IS NULL OR claimed_at >= now-lease`）统计；`DocumentProgressService.list` 的 pending 计数同样忽略过期 claim；`PendingCount` 语义不变。
+- **孤儿 op 自愈**：housekeeping 新增 `reapOrphanWikiOps`——终态/已删除文档上超过租约的 `wiki:ingest/ingest` op 归档为死信（`wikiOrphanReason`）、把 `wiki_ingest_results` 的 running/pending 改 failed 并写 `dead_letter_id`（`/wiki/retry` 可恢复），再删队列行；扫描与事务内都复查文档仍处终态。
+- **回归测试**：`knowledge_subtask_slot_test.go`（同槽二次释放不重复扣减、无键旧语义、新 attempt 清旧槽）、`wiki_ingest_progress_finalization_test.go` 的 `TestWikiProgressRetryNewOpOwnsFreshSlot`（双方言）、`extract_graph_cancel_test.go`（取消→`context.Canceled`，非 skip）、`knowledge_housekeeping_orphan_wiki_test.go`、`document_progress_test.go` 的 stale claim 用例、`task_queue_test.go` 的 `PendingCountExcludingStale`。
+- **零回归**：`internal/application/repository` 与 `internal/database` 全绿；service 包失败集与父提交 `42bc60467` 完全一致（12 个既有环境性失败）。
+
+**运行态观察**：部署后重启 worker 重新抢占到 op 7794（`claim_epoch=2`），正在重跑该文档的 Wiki Map（模型配额有波动，任务在重启后自动续跑）；`knowledge_subtask_slots` 表已随启动迁移创建。
+
 ## 9. 空文本文档死信修复 + 扫描件重解析（2026-12-25 完成）
 
 **问题**：`20世纪50年代女兵进疆与新疆稳定.pdf`（4 页扫描件+OCR 层）上传时未带 mineru_cloud 覆盖项，docreader 按设计丢弃整页图的 OCR 文字层（防乱码），Go 侧 VLM 未启用 → chunk 只有图片链接（270 字符）→ `mapOneDocument` 在 `hasSufficientTextContent` 处跳过 → durable claim 未结算，stage handoff 每 10s 重投，10 次后死信（`failed, attempts=10`）。
