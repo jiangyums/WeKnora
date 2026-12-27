@@ -215,6 +215,7 @@ func newReparseE2EHarness(t *testing.T) *reparseE2EHarness {
 		&types.Chunk{},
 		&types.ChunkRevision{},
 		&types.TaskPendingOp{},
+		&types.KnowledgeSubtaskSlot{},
 		&types.StoredResource{},
 		&types.ResourceBinding{},
 		&types.ResourceAccessGrant{},
