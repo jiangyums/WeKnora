@@ -332,6 +332,10 @@ func (s *DocumentProgressService) list(
 			WHERE held.task_type=p.task_type AND held.scope=p.scope AND held.scope_id=p.scope_id
 			AND held.dedup_key=p.dedup_key AND held.claimed_at>=?) THEN 1 ELSE 0 END) AS claimed`, stale, stale).
 		Joins("JOIN task_pending_ops p ON "+s.pendingSQL()).
+		// A claim older than the lease belongs to a dead worker (the same
+		// threshold ClaimBatch uses to reclaim): the op will never run, so it
+		// must not keep the document's wiki status pinned to queued/processing.
+		Where("(p.claimed_at IS NULL OR p.claimed_at >= ?)", stale).
 		Where("k.id IN ?", ids).Group("k.id").Scan(&pending).Error; err != nil {
 		return nil, err
 	}

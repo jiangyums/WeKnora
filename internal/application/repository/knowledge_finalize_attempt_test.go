@@ -45,7 +45,8 @@ func finalizeAttemptPostgresDB(t *testing.T) (*gorm.DB, string) {
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
-	require.NoError(t, db.AutoMigrate(&types.Knowledge{}, &types.KnowledgeProcessingSpan{}))
+	require.NoError(t, db.AutoMigrate(
+		&types.Knowledge{}, &types.KnowledgeProcessingSpan{}, &types.KnowledgeSubtaskSlot{}))
 	return db, dsn
 }
 

@@ -251,6 +251,16 @@ func extractGraphResilient(
 	if err == nil {
 		return graph, nil
 	}
+	// A cancelled context (worker shutdown, task timeout, user cancel) aborts
+	// the model call mid-stream; the truncated reply looks like a parse
+	// failure. That is not a content problem the split retry below can fix,
+	// and reporting errGraphSkipped would make the handler return success and
+	// release its finalizing slot — then the redelivered run would release the
+	// slot again, draining a sibling's slot and promoting the document before
+	// that sibling (e.g. the Wiki build) finished. Surface the cancellation.
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
 	if !graphParseFailureRE.MatchString(err.Error()) {
 		return nil, err // transport/auth: normal retry path
 	}
@@ -269,6 +279,12 @@ func extractGraphResilient(
 		right = g
 	} else {
 		logger.Warnf(ctx, "graph extraction right half failed: %v", e)
+	}
+	// An interrupted run must be retried whole: merging whatever half happened
+	// to arrive would publish a partial graph and drain the slot as if the
+	// batch had finished.
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
 	}
 	if left == nil && right == nil {
 		return nil, errGraphSkipped

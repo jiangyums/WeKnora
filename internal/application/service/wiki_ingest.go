@@ -1447,7 +1447,9 @@ func (s *wikiIngestService) trimPendingList(ctx context.Context, ids []int64) er
 // already zero: FinalizeSubtask guards both the decrement (count > 0) and
 // the promote (parse_status = finalizing AND count = 0), so an op enqueued
 // before this accounting shipped is a harmless no-op.
-func (s *wikiIngestService) finalizeWikiSubtask(ctx context.Context, knowledgeID string, attempt int) {
+func (s *wikiIngestService) finalizeWikiSubtask(
+	ctx context.Context, knowledgeID string, attempt int, pendingOpID int64,
+) {
 	// Wiki is only finalized when its op reaches a terminal state, so this is
 	// always an intended drain (retErr=nil, final=true). Detached context: the
 	// wiki batch worker may be mid-shutdown or have a cancelled ctx when this
@@ -1456,8 +1458,13 @@ func (s *wikiIngestService) finalizeWikiSubtask(ctx context.Context, knowledgeID
 	// An op from a superseded attempt skips the drain: reparse zeroed that
 	// attempt's counter, and draining now would release a slot of the new
 	// run, promoting it to completed before its own enrichment finished.
+	//
+	// The slot is named after the pending op so a manual /wiki/retry (which
+	// keeps the attempt but enqueues a fresh op) owns a fresh slot, while a
+	// second drain of the same op is a no-op.
 	superseded := attemptSuperseded(ctx, s.tracker(), knowledgeID, attempt)
-	finalizeSubtaskDetached(ctx, s.knowledgeRepo, knowledgeID, "wiki", nil, superseded, true, attempt)
+	finalizeSubtaskDetached(ctx, s.knowledgeRepo, knowledgeID,
+		types.WikiSubtaskSlotKey(pendingOpID), nil, superseded, true, attempt)
 }
 
 // finalizeWikiSubtaskTerminal releases the slot for a Wiki op that just hit
@@ -1468,9 +1475,9 @@ func (s *wikiIngestService) finalizeWikiSubtask(ctx context.Context, knowledgeID
 // completed — the durable progress path settles failure and promotion in
 // one transaction, which is the deployment that matters.
 func (s *wikiIngestService) finalizeWikiSubtaskTerminal(
-	ctx context.Context, knowledgeID string, attempt int, reason string,
+	ctx context.Context, knowledgeID string, attempt int, pendingOpID int64, reason string,
 ) {
-	s.finalizeWikiSubtask(ctx, knowledgeID, attempt)
+	s.finalizeWikiSubtask(ctx, knowledgeID, attempt, pendingOpID)
 	marked := s.markWikiFailureBestEffort(ctx, knowledgeID, reason)
 	if !marked {
 		logger.Warnf(ctx,
@@ -1502,7 +1509,7 @@ func (s *wikiIngestService) settleSkippedDocument(
 	ctx context.Context, progress *wikiProgressBatch, op WikiPendingOp,
 ) {
 	if progress == nil {
-		s.finalizeWikiSubtask(ctx, op.KnowledgeID, op.Attempt)
+		s.finalizeWikiSubtask(ctx, op.KnowledgeID, op.Attempt, op.dbID)
 		return
 	}
 	claim, ok := progress.claims[op.dbID]
@@ -1570,7 +1577,7 @@ func (s *wikiIngestService) requeueFailedOps(ctx context.Context, payload WikiIn
 		// for deleted knowledge that has no counter to drain). The
 		// matching +1 was seeded by KnowledgePostProcess.SetFinalizing.
 		if op.Op == WikiOpIngest {
-			s.finalizeWikiSubtaskTerminal(ctx, op.KnowledgeID, op.Attempt,
+			s.finalizeWikiSubtaskTerminal(ctx, op.KnowledgeID, op.Attempt, op.dbID,
 				fmt.Sprintf("dropped after %d failures", count))
 		}
 		logger.Warnf(ctx, "wiki ingest: dropping op %s (%s) after %d failures (limit %d)", op.KnowledgeID, op.DocTitle, count, wikiMaxFailRetries)

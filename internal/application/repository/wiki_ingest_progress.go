@@ -966,7 +966,12 @@ func (r *taskPendingOpsRepository) settleWikiClaim(
 			// 两条 UPDATE 各自复制语句，保留归属限制，避免扣减条件污染状态晋升。
 			scoped := tx.Where("tenant_id = ? AND knowledge_base_id = ?", claim.TenantID, claim.KnowledgeBaseID).
 				Session(&gorm.Session{})
-			promoted, err := finalizeSubtask(scoped, claim.KnowledgeID)
+			// The slot is named after the pending op: a manual /wiki/retry keeps
+			// the attempt but enqueues a fresh op that owns a fresh slot, while a
+			// duplicate settle of this same claim is a no-op.
+			promoted, err := finalizeSubtaskSlot(
+				scoped, claim.KnowledgeID, claim.Attempt, types.WikiSubtaskSlotKey(claim.PendingOpID),
+			)
 			if err != nil {
 				return err
 			}

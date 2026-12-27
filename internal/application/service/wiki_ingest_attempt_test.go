@@ -53,7 +53,7 @@ func TestFinalizeWikiSubtaskSkipsSupersededAttempt(t *testing.T) {
 			repo := &flakyFinalizeRepo{}
 			svc := &wikiIngestService{knowledgeRepo: repo, spanTracker: newAttemptTracker(2)}
 
-			svc.finalizeWikiSubtask(context.Background(), "k-1", test.attempt)
+			svc.finalizeWikiSubtask(context.Background(), "k-1", test.attempt, 42)
 
 			assert.Equal(t, test.wantDrains, repo.successes)
 		})

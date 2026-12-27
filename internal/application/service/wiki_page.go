@@ -1125,6 +1125,17 @@ func bfsEgoSlugs(
 	return visited
 }
 
+// staleAwarePendingCounter is the optional capability letting GetStats ignore
+// pending rows whose claim is older than the lease: such a claim belongs to a
+// dead worker and will never run, so counting it would keep the Wiki panel
+// spinning forever. Test doubles that only implement PendingCount fall back to
+// it unchanged.
+type staleAwarePendingCounter interface {
+	PendingCountExcludingStale(
+		ctx context.Context, taskType, scope, scopeID string, staleBefore time.Time,
+	) (int64, error)
+}
+
 // GetStats returns aggregate statistics about the wiki
 func (s *wikiPageService) GetStats(ctx context.Context, kbID string) (*types.WikiStats, error) {
 	counts, err := s.repo.CountByType(ctx, kbID)
@@ -1171,7 +1182,13 @@ func (s *wikiPageService) GetStats(ctx context.Context, kbID string) (*types.Wik
 	if s.taskPendingRepo != nil {
 		// Pending wiki ingest ops live in task_pending_ops keyed by
 		// (task_type="wiki:ingest", scope="knowledge_base", scope_id=kbID).
-		pendingTasks, _ = s.taskPendingRepo.PendingCount(ctx, wikiTaskType, wikiTaskScope, kbID)
+		// A claim older than the lease is dead work, not pending work.
+		if counter, ok := s.taskPendingRepo.(staleAwarePendingCounter); ok {
+			pendingTasks, _ = counter.PendingCountExcludingStale(ctx, wikiTaskType, wikiTaskScope, kbID,
+				time.Now().UTC().Add(-wikiClaimLifetime()))
+		} else {
+			pendingTasks, _ = s.taskPendingRepo.PendingCount(ctx, wikiTaskType, wikiTaskScope, kbID)
+		}
 	}
 	if s.redisClient != nil {
 		// The "active batch in progress" flag is still a Redis-only

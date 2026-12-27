@@ -2,9 +2,11 @@ package repository
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/stretchr/testify/require"
@@ -59,6 +61,51 @@ func TestWikiProgressSettlementPromotesFinalSlot(t *testing.T) {
 			})
 		})
 	}
+}
+
+// TestWikiProgressRetryNewOpOwnsFreshSlot: a manual /wiki/retry keeps the
+// parse attempt and pending_subtasks_count+1 but enqueues a fresh op. The slot
+// identity therefore names the op (wiki:<id>), not the attempt: the retried
+// claim must be able to drain its own slot instead of colliding with the
+// archived one and leaving the document stuck in "finalizing".
+func TestWikiProgressRetryNewOpOwnsFreshSlot(t *testing.T) {
+	forWikiProgressDialects(t, func(t *testing.T, db *gorm.DB) {
+		claim := prepareWikiFinalSlot(t, db, 2)
+		repo := wikiProgressRepo(t, db)
+		settled, err := repo.SettleWikiIngestClaim(context.Background(), claim, true, false)
+		require.NoError(t, err)
+		require.True(t, settled)
+		assertWikiFinalSlot(t, db, claim, 1, types.ParseStatusFinalizing, 0)
+
+		retry := &types.TaskPendingOp{
+			TenantID: claim.TenantID, TaskType: types.TypeWikiIngest,
+			Scope: types.TaskScopeKnowledgeBase, ScopeID: claim.KnowledgeBaseID,
+			DedupKey: claim.KnowledgeID, Op: "ingest",
+			Payload: json.RawMessage(`{"attempt":3}`), EnqueuedAt: time.Now(),
+		}
+		queue := NewTaskPendingOpsRepository(db)
+		require.NoError(t, queue.Enqueue(context.Background(), retry))
+		rows, err := queue.ClaimBatch(
+			context.Background(), types.TypeWikiIngest, types.TaskScopeKnowledgeBase,
+			claim.KnowledgeBaseID, 1, time.Now().Add(-time.Hour),
+		)
+		require.NoError(t, err)
+		require.Len(t, rows, 1)
+		next := types.WikiProgressClaim{
+			PendingOpID: retry.ID, Epoch: rows[0].ClaimEpoch,
+			TenantID: claim.TenantID, KnowledgeBaseID: claim.KnowledgeBaseID,
+			KnowledgeID: claim.KnowledgeID, Op: "ingest", Attempt: 3, SourceAttempt: 3,
+		}
+		saveWikiProgressPlan(t, db, next, "entity/final-slot")
+		require.NoError(t, wikiProgressRepo(t, db).CompleteWikiPageNoop(
+			context.Background(), wikiProgressCommit(next, "entity/final-slot"),
+		))
+
+		settled, err = repo.SettleWikiIngestClaim(context.Background(), next, true, false)
+		require.NoError(t, err)
+		require.True(t, settled)
+		assertWikiFinalSlot(t, db, next, 0, types.ParseStatusCompleted, 0)
+	})
 }
 
 func TestWikiProgressSettlementPreservesOtherSubtasks(t *testing.T) {

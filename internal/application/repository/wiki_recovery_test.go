@@ -23,7 +23,8 @@ func setupWikiRecovery(t *testing.T) (WikiRecoveryRepository, *gorm.DB) {
 	db := setupTaskQueueTestDB(t)
 	require.NoError(t, db.AutoMigrate(
 		&types.WikiIngestResult{}, &types.WikiIngestMapStep{},
-		&types.WikiIngestPlan{}, &types.WikiIngestPageProgress{}, &types.WikiIngestStageCheckpoint{}))
+		&types.WikiIngestPlan{}, &types.WikiIngestPageProgress{}, &types.WikiIngestStageCheckpoint{},
+		&types.KnowledgeSubtaskSlot{}))
 	for _, ddl := range []string{
 		taskQueueKnowledgeBaseTestDDL, taskQueueKnowledgeTestDDL, spansTestDDL, wikiPagesTestDDL,
 		`ALTER TABLE knowledge_bases ADD COLUMN updated_at DATETIME`,

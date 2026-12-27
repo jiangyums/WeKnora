@@ -105,7 +105,7 @@ func setupFinalizingPendingOpTest(t *testing.T) (*gorm.DB, interfaces.TaskPendin
 	repo := NewTaskPendingOpsRepository(db)
 	seeder, ok := repo.(interfaces.TaskPendingOpsFinalizingSeeder)
 	require.True(t, ok, "task pending repository must support atomic finalizing handoff")
-	require.NoError(t, db.AutoMigrate(&types.KnowledgeProcessingSpan{}))
+	require.NoError(t, db.AutoMigrate(&types.KnowledgeProcessingSpan{}, &types.KnowledgeSubtaskSlot{}))
 	require.NoError(t, db.Exec(taskQueueKnowledgeBaseTestDDL).Error)
 	require.NoError(t, db.Exec(taskQueueKnowledgeTestDDL).Error)
 	require.NoError(t, db.Exec(
@@ -508,6 +508,42 @@ func TestTaskPendingOps_PendingCount_ScopedTuple(t *testing.T) {
 	n, err = repo.PendingCount(ctx, "wiki:ingest", "knowledge_base", "missing")
 	require.NoError(t, err)
 	assert.Equal(t, int64(0), n)
+}
+
+// TestTaskPendingOps_PendingCountExcludingStale: a row whose claim lease
+// expired belongs to a dead worker and will never run, so the stale-aware
+// count must ignore it while keeping unclaimed and freshly claimed rows.
+// PendingCount itself keeps counting everything (crash recovery relies on it).
+func TestTaskPendingOps_PendingCountExcludingStale(t *testing.T) {
+	db := setupTaskQueueTestDB(t)
+	repo := NewTaskPendingOpsRepository(db)
+	ctx := context.Background()
+
+	require.NoError(t, repo.Enqueue(ctx, makePendingOp("wiki:ingest", "knowledge_base", "kb", "ingest", "k1", nil)))
+	require.NoError(t, repo.Enqueue(ctx, makePendingOp("wiki:ingest", "knowledge_base", "kb", "ingest", "k2", nil)))
+	require.NoError(t, repo.Enqueue(ctx, makePendingOp("wiki:ingest", "knowledge_base", "kb", "ingest", "k3", nil)))
+
+	var rows []types.TaskPendingOp
+	require.NoError(t, db.Order("id").Find(&rows).Error)
+	require.Len(t, rows, 3)
+	now := time.Now().UTC()
+	require.NoError(t, db.Model(&types.TaskPendingOp{}).Where("id = ?", rows[1].ID).
+		Updates(map[string]any{"claimed_at": now.Add(-2 * time.Hour)}).Error)
+	require.NoError(t, db.Model(&types.TaskPendingOp{}).Where("id = ?", rows[2].ID).
+		Updates(map[string]any{"claimed_at": now.Add(-time.Minute)}).Error)
+
+	counter, ok := NewTaskPendingOpsRepository(db).(interface {
+		PendingCountExcludingStale(context.Context, string, string, string, time.Time) (int64, error)
+	})
+	require.True(t, ok)
+
+	all, err := repo.PendingCount(ctx, "wiki:ingest", "knowledge_base", "kb")
+	require.NoError(t, err)
+	assert.Equal(t, int64(3), all, "PendingCount keeps counting stale claims")
+
+	live, err := counter.PendingCountExcludingStale(ctx, "wiki:ingest", "knowledge_base", "kb", now.Add(-time.Hour))
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), live, "unclaimed + fresh claim count; stale claim does not")
 }
 
 // TestTaskPendingOps_DeleteByDedupKey_Filters tests the wiki delete-race

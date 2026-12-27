@@ -215,7 +215,7 @@ func (r *taskPendingOpsRepository) SeedKnowledgeFinalizingWithPendingOp(
 		if err := tx.Create(op).Error; err != nil {
 			return false, err
 		}
-		return true, nil
+		return true, dropPreviousAttemptSlots(tx, knowledgeID, attempt)
 	})
 }
 
@@ -584,6 +584,35 @@ func (r *taskPendingOpsRepository) PendingCount(
 	}
 	return n, nil
 }
+
+// PendingCountExcludingStale counts the rows a consumer could still act on:
+// unclaimed rows and rows whose claim is at or after staleBefore (the same
+// lease threshold ClaimBatch uses to decide a claim was abandoned). A row
+// whose claim is older than the lease belongs to a dead worker and must not
+// keep a statistics panel spinning on work that will never run. Consumed
+// through a capability assertion so test doubles keep their PendingCount.
+func (r *taskPendingOpsRepository) PendingCountExcludingStale(
+	ctx context.Context,
+	taskType, scope, scopeID string,
+	staleBefore time.Time,
+) (int64, error) {
+	staleBefore = staleBefore.UTC()
+	var n int64
+	if err := r.db.WithContext(ctx).
+		Model(&types.TaskPendingOp{}).
+		Where("task_type = ? AND scope = ? AND scope_id = ?", taskType, scope, scopeID).
+		Where("claimed_at IS NULL OR claimed_at >= ?", staleBefore).
+		Count(&n).Error; err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// Assert the stale-aware counter stays on the concrete repository: the wiki
+// statistics reader consumes it through a capability assertion.
+var _ interface {
+	PendingCountExcludingStale(ctx context.Context, taskType, scope, scopeID string, staleBefore time.Time) (int64, error)
+} = (*taskPendingOpsRepository)(nil)
 
 // ClaimableCount uses ClaimBatch's eligibility and grouping rules so running
 // documents and multiple queued operations for one document do not inflate

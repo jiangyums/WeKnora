@@ -67,6 +67,7 @@ func wikiProgressTestDB(t *testing.T, dialect string) *gorm.DB {
 		&types.WikiIngestStageCheckpoint{},
 		&types.WikiIngestResult{}, &types.TaskDeadLetter{},
 		&types.WikiPage{}, &types.WikiPageRevision{},
+		&types.KnowledgeSubtaskSlot{},
 	))
 	require.NoError(t, db.Exec(
 		"CREATE TABLE knowledge_processing_spans (knowledge_id VARCHAR(128), attempt INTEGER)",

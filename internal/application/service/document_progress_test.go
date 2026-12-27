@@ -121,6 +121,33 @@ func addProgressPending(t *testing.T, db *gorm.DB, id string, attempt int) *type
 	return op
 }
 
+// A pending row whose claim lease expired belongs to a dead worker: the wiki
+// op will never run on its own, so it must not pin the document to
+// queued/processing forever. It is still a pending row for retry accounting,
+// so the document remains "unfinished" and can be started again.
+func TestDocumentProgressIgnoresStaleClaimWhenDecidingWikiStatus(t *testing.T) {
+	db := progressTestDB(t)
+	seedProgressDocument(t, db, "doc", true)
+	addProgressSpan(t, db, "doc", 1, types.StageDocReader, types.SpanStatusDone)
+	row := addProgressPending(t, db, "doc", 1)
+	require.NoError(t, db.Model(row).
+		Update("claimed_at", time.Now().UTC().Add(-2*wikiClaimLifetime())).Error)
+	addProgressSpan(t, db, "doc", 1, "postprocess.wiki", types.SpanStatusFailed)
+
+	s := NewDocumentProgressService(db, &progressTestQueue{})
+	page, err := s.List(context.Background(), DocumentProgressFilter{Status: "all", Page: 1, PageSize: 25})
+	require.NoError(t, err)
+	require.Len(t, page.Documents, 1)
+	doc := page.Documents[0]
+	// Without the stale filter the pending row would paint queued/processing
+	// (or retrying, FailCount is 2) over the failed wiki span.
+	require.Zero(t, doc.WikiPending)
+	require.NotEqual(t, "processing", doc.WikiStatus, "a stale claim is dead work, not processing")
+	require.NotEqual(t, "queued", doc.WikiStatus)
+	require.NotEqual(t, "retrying", doc.WikiStatus)
+	require.Equal(t, "failed", doc.WikiStatus)
+}
+
 func TestDocumentProgressSeparatesCurrentAttemptAndFailureHistory(t *testing.T) {
 	db := progressTestDB(t)
 	seedProgressDocument(t, db, "doc", true)

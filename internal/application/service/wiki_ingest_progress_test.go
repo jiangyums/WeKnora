@@ -73,6 +73,7 @@ func wikiIngestProgressDB(t *testing.T, dialect string) *gorm.DB {
 		&types.WikiIngestStageCheckpoint{},
 		&types.WikiIngestResult{}, &types.TaskDeadLetter{},
 		&types.WikiPage{}, &types.WikiPageRevision{}, &types.WikiFolder{},
+		&types.KnowledgeSubtaskSlot{},
 	))
 	// 保留真实仓储查询的归属、软删除及结算列，夹具没有公司数据和模型供应商配置。
 	for _, ddl := range []string{

@@ -563,9 +563,11 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
 	// The parse attempt each document's op was queued under, for the slot
 	// release after reduce (see finalizeWikiSubtask).
 	opAttempts := make(map[string]int, len(pendingOps))
+	opIDs := make(map[string]int64, len(pendingOps))
 	for _, op := range pendingOps {
 		if op.Op == WikiOpIngest {
 			opAttempts[op.KnowledgeID] = op.Attempt
+			opIDs[op.KnowledgeID] = op.dbID
 		}
 	}
 
@@ -1307,7 +1309,7 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
 		// held — the retry (or the dead-letter drain in requeueFailedOps)
 		// releases it once the op reaches a real terminal state.
 		if _, unapplied := unappliedSlugKIDs[r.KnowledgeID]; !unapplied && progress == nil {
-			s.finalizeWikiSubtask(ctx, r.KnowledgeID, opAttempts[r.KnowledgeID])
+			s.finalizeWikiSubtask(ctx, r.KnowledgeID, opAttempts[r.KnowledgeID], opIDs[r.KnowledgeID])
 		}
 		if _, incomplete := unappliedSlugKIDs[r.KnowledgeID]; progress != nil && incomplete {
 			if r.WikiSpan != nil {

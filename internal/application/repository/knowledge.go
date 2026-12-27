@@ -11,6 +11,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 var ErrKnowledgeNotFound = errors.New("knowledge not found")
@@ -55,6 +56,14 @@ type knowledgeRepository struct {
 // the enrichment-failure marker in production.
 var _ interface {
 	RecordSubtaskFailure(ctx context.Context, id, reason string) bool
+} = (*knowledgeRepository)(nil)
+
+// FinalizeSubtaskSlot is likewise consumed through a capability assertion by
+// the service's slot release helper (test doubles keep using FinalizeSubtask).
+// Assert it so dropping the method fails the build instead of silently making
+// every drain non-idempotent again.
+var _ interface {
+	FinalizeSubtaskSlot(ctx context.Context, id string, attempt int, slotKey string) (int, bool, error)
 } = (*knowledgeRepository)(nil)
 
 // NewKnowledgeRepository creates a new knowledge repository
@@ -724,6 +733,32 @@ func (r *knowledgeRepository) UpdateActiveDeletingKnowledgeColumns(
 func (r *knowledgeRepository) FinalizeSubtask(
 	ctx context.Context, id string, attempt int,
 ) (int, bool, error) {
+	return r.finalizeSubtaskFenced(ctx, id, attempt, "")
+}
+
+// FinalizeSubtaskSlot is FinalizeSubtask made idempotent per post-process
+// subtask. slotKey identifies the subtask inside one parse attempt (for
+// example "graph_batch[3]", "summary", "question_batch[0]", or
+// types.WikiSubtaskSlotKey). The slot is claimed in knowledge_subtask_slots
+// inside the same transaction as the decrement, so a second release for the
+// same slot (an asynq redelivery after a graceful shutdown, a retried handler
+// that had already drained, ...) is a no-op: the counter keeps belonging to
+// the subtasks that really are outstanding.
+//
+// Consumed through a capability assertion, like RecordSubtaskFailure, so the
+// many nil-embedded KnowledgeRepository test doubles keep compiling.
+func (r *knowledgeRepository) FinalizeSubtaskSlot(
+	ctx context.Context, id string, attempt int, slotKey string,
+) (int, bool, error) {
+	if slotKey == "" {
+		return r.FinalizeSubtask(ctx, id, attempt)
+	}
+	return r.finalizeSubtaskFenced(ctx, id, attempt, slotKey)
+}
+
+func (r *knowledgeRepository) finalizeSubtaskFenced(
+	ctx context.Context, id string, attempt int, slotKey string,
+) (int, bool, error) {
 	var promoted bool
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// Take the same write lock as SetFinalizing before reading the latest
@@ -749,6 +784,12 @@ func (r *knowledgeRepository) FinalizeSubtask(
 				return err
 			}
 		}
+		if slotKey != "" {
+			claimed, err := claimSubtaskSlot(tx, id, attempt, slotKey)
+			if err != nil || !claimed {
+				return err
+			}
+		}
 		var err error
 		promoted, err = finalizeSubtask(tx, id)
 		return err
@@ -770,6 +811,37 @@ func (r *knowledgeRepository) FinalizeSubtask(
 		return 0, promoted, nil
 	}
 	return snap.PendingSubtasksCount, promoted, nil
+}
+
+// claimSubtaskSlot records one slot release, returning false when this
+// (knowledge, attempt, slot) already released. The insert is the idempotency
+// gate: callers decrement only together with a fresh claim, inside the same
+// transaction, so a rollback never leaves a slot marked drained.
+func claimSubtaskSlot(db *gorm.DB, id string, attempt int, slotKey string) (bool, error) {
+	res := db.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "knowledge_id"}, {Name: "attempt"}, {Name: "slot_key"}},
+		DoNothing: true,
+	}).Create(&types.KnowledgeSubtaskSlot{
+		KnowledgeID: id,
+		Attempt:     attempt,
+		SlotKey:     slotKey,
+		CreatedAt:   time.Now().UTC(),
+	})
+	if res.Error != nil {
+		return false, res.Error
+	}
+	return res.RowsAffected == 1, nil
+}
+
+// finalizeSubtaskSlot is the in-transaction counterpart of FinalizeSubtaskSlot
+// used by repository code that already owns the transaction and its fences
+// (the Wiki claim settlement). It releases one named slot on db.
+func finalizeSubtaskSlot(db *gorm.DB, id string, attempt int, slotKey string) (bool, error) {
+	claimed, err := claimSubtaskSlot(db, id, attempt, slotKey)
+	if err != nil || !claimed {
+		return false, err
+	}
+	return finalizeSubtask(db, id)
 }
 
 // finalizeSubtask releases one finalizing slot on db, which may be a
@@ -895,8 +967,25 @@ func (r *knowledgeRepository) SetFinalizing(
 					types.EnrichmentFailurePrefix+"%"),
 				"updated_at": now,
 			})
-		return res.RowsAffected > 0, res.Error
+		if res.Error != nil {
+			return false, res.Error
+		}
+		if res.RowsAffected == 0 {
+			return false, nil
+		}
+		return true, dropPreviousAttemptSlots(tx, id, attempt)
 	})
+}
+
+// dropPreviousAttemptSlots clears the slot receipts of older attempts of the
+// same document once a new attempt seeds its own counter. Older rows can never
+// match a drain again: every drain is fenced to the current attempt.
+func dropPreviousAttemptSlots(tx *gorm.DB, id string, attempt int) error {
+	if attempt <= 0 {
+		return nil
+	}
+	return tx.Where("knowledge_id = ? AND attempt <> ?", id, attempt).
+		Delete(&types.KnowledgeSubtaskSlot{}).Error
 }
 
 // CompleteProcessingWithoutSubtasks is the zero-enrichment counterpart of

@@ -20,8 +20,10 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -255,6 +257,7 @@ func (h *HousekeepingService) runSweep(ctx context.Context) {
 		}
 	}
 	h.dropExpiredWikiOps(ctx, wikiExpired)
+	h.reapOrphanWikiOps(ctx)
 	if spanSkipped > 0 {
 		// Visibility into "we considered killing N rows but their
 		// span tree showed they're still progressing". Ops can grep
@@ -415,6 +418,123 @@ func (h *HousekeepingService) dropExpiredWikiOps(ctx context.Context, expired []
 	}
 	if res.RowsAffected > 0 {
 		logger.Infof(ctx, "[Housekeeping] dropped %d wiki ingest op(s) held past %s", res.RowsAffected, wikiHoldLimit)
+	}
+}
+
+// wikiOrphanReason explains a Wiki ingest op archived by reapOrphanWikiOps.
+const wikiOrphanReason = "Wiki ingest was interrupted: the document already finished without it (archived by housekeeping)"
+
+// reapOrphanWikiOps removes durable Wiki ingest ops that can no longer settle
+// because their document already reached a terminal state or was deleted.
+// Settlement decrements the document's finalizing counter under an attempt
+// fence, so such an op is unreachable: nobody will ever consume or delete it.
+// Left in place it keeps every wiki surface busy forever (GetStats counts the
+// row as pending, DocumentProgress reports the document as queued/processing)
+// and its claim blocks re-triggering for the stale lease. Once the claim is
+// beyond the lease (or the op was never claimed and is equally old) the op is
+// archived as a dead letter so /wiki/retry can restore it, its result row is
+// closed as failed, and the queue row is deleted.
+func (h *HousekeepingService) reapOrphanWikiOps(ctx context.Context) {
+	staleBefore := time.Now().UTC().Add(-wikiClaimLifetime())
+	staleClause := `((claimed_at IS NOT NULL AND claimed_at < ?)
+		OR (claimed_at IS NULL AND (enqueued_at IS NULL OR enqueued_at < ?)))`
+	type orphanOp struct {
+		ID          int64           `gorm:"column:id"`
+		TenantID    uint64          `gorm:"column:tenant_id"`
+		ScopeID     string          `gorm:"column:scope_id"`
+		KnowledgeID string          `gorm:"column:dedup_key"`
+		Payload     json.RawMessage `gorm:"column:payload"`
+		FailCount   int             `gorm:"column:fail_count"`
+	}
+	var ops []orphanOp
+	err := h.db.WithContext(ctx).
+		Table("task_pending_ops AS p").
+		Select(`p.id AS id, p.tenant_id AS tenant_id, p.scope_id AS scope_id,
+			p.dedup_key AS dedup_key, p.payload AS payload, p.fail_count AS fail_count`).
+		Joins(`LEFT JOIN knowledges k ON k.id = p.dedup_key AND k.tenant_id = p.tenant_id
+			AND k.knowledge_base_id = p.scope_id`).
+		Where("p.task_type = ? AND p.scope = ? AND p.op = ?", wikiTaskType, wikiTaskScope, WikiOpIngest).
+		Where(`((p.claimed_at IS NOT NULL AND p.claimed_at < ?)
+			OR (p.claimed_at IS NULL AND (p.enqueued_at IS NULL OR p.enqueued_at < ?)))`,
+			staleBefore, staleBefore).
+		Where("(k.id IS NULL OR k.deleted_at IS NOT NULL OR k.parse_status IN ?)", terminalParseStatuses).
+		Order("p.id ASC").
+		Limit(500).
+		Find(&ops).Error
+	if err != nil {
+		logger.Warnf(ctx, "[Housekeeping] orphan wiki op scan failed: %v", err)
+		return
+	}
+	reaped := 0
+	for _, op := range ops {
+		reapedThis := false
+		err := h.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			// Re-read the document inside the transaction: the scan ran on an
+			// earlier snapshot, and a reparse/retry may have moved the row
+			// back to an in-flight state where its wiki op is not an orphan.
+			var docs []struct {
+				ParseStatus string     `gorm:"column:parse_status"`
+				DeletedAt   *time.Time `gorm:"column:deleted_at"`
+			}
+			if err := tx.Table("knowledges").
+				Select("parse_status, deleted_at").
+				Where("id = ? AND tenant_id = ? AND knowledge_base_id = ?",
+					op.KnowledgeID, op.TenantID, op.ScopeID).
+				Limit(1).Find(&docs).Error; err != nil {
+				return err
+			}
+			found := len(docs) > 0
+			liveDoc := found && docs[0].DeletedAt == nil
+			if liveDoc && !slices.Contains(terminalParseStatuses, docs[0].ParseStatus) {
+				// The document moved back to an in-flight state after the
+				// scan (reparse/retry): its op is not an orphan.
+				return nil
+			}
+			res := tx.Where("id = ?", op.ID).
+				Where(staleClause, staleBefore, staleBefore).
+				Delete(&types.TaskPendingOp{})
+			if res.Error != nil || res.RowsAffected == 0 {
+				// Lost a race with a consumer that settled or claimed it
+				// after the scan: leave it to that owner.
+				return res.Error
+			}
+			reapedThis = true
+			failedAt := time.Now().UTC()
+			// Only a live document can be retried later, so only it gets a
+			// dead letter; deleted/cancelled rows just lose the orphan op.
+			if liveDoc &&
+				(docs[0].ParseStatus == types.ParseStatusCompleted || docs[0].ParseStatus == types.ParseStatusFailed) {
+				dl := &types.TaskDeadLetter{
+					TenantID: op.TenantID, TaskType: wikiTaskType, Scope: wikiTaskScope,
+					ScopeID: op.ScopeID, RelatedID: op.KnowledgeID, Payload: op.Payload,
+					LastError: wikiOrphanReason, FailCount: op.FailCount, FailedAt: failedAt,
+				}
+				if err := tx.Create(dl).Error; err != nil {
+					return err
+				}
+				if err := tx.Model(&types.WikiIngestResult{}).
+					Where("tenant_id = ? AND knowledge_base_id = ? AND knowledge_id = ? AND status IN ?",
+						op.TenantID, op.ScopeID, op.KnowledgeID, []string{"running", "pending"}).
+					Updates(map[string]interface{}{
+						"status": "failed", "last_error": wikiOrphanReason,
+						"dead_letter_id": dl.ID, "updated_at": failedAt,
+					}).Error; err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			logger.Warnf(ctx, "[Housekeeping] reaping orphan wiki op %d (%s) failed: %v",
+				op.ID, op.KnowledgeID, err)
+			continue
+		}
+		if reapedThis {
+			reaped++
+		}
+	}
+	if reaped > 0 {
+		logger.Infof(ctx, "[Housekeeping] reaped %d orphan wiki ingest op(s) on finished documents", reaped)
 	}
 }
 

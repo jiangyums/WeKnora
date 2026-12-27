@@ -19,7 +19,8 @@ func publicationDB(t *testing.T, backend string) *gorm.DB {
 		db, _ = finalizeAttemptPostgresDB(t)
 	} else {
 		db = setupKnowledgeTestDB(t)
-		require.NoError(t, db.AutoMigrate(&types.Knowledge{}, &types.KnowledgeProcessingSpan{}))
+		require.NoError(t, db.AutoMigrate(
+			&types.Knowledge{}, &types.KnowledgeProcessingSpan{}, &types.KnowledgeSubtaskSlot{}))
 	}
 	require.NoError(
 		t,

@@ -280,7 +280,10 @@ func finalizeSubtaskDetached(
 	if retErr != nil {
 		recordSubtaskFailure(ctx, repo, knowledgeID, source, retErr)
 	}
-	if err := releaseSubtaskSlot(ctx, repo, knowledgeID, parseAttempt); err != nil {
+	// source doubles as the slot's identity: releasing the same slot twice
+	// (a redelivered task, or a handler that already drained before a retry)
+	// is a no-op instead of stealing a sibling's slot.
+	if err := releaseSubtaskSlot(ctx, repo, knowledgeID, parseAttempt, source); err != nil {
 		logger.Errorf(ctx, "finalize subtask decrement failed source=%s knowledge=%s err=%v; "+
 			"row will be left to the housekeeping sweep", source, knowledgeID, err)
 	}
@@ -328,17 +331,34 @@ const (
 	subtaskSlotReleaseBackoff  = 200 * time.Millisecond
 )
 
+// subtaskSlotReleaser is the capability releaseSubtaskSlot uses to make a
+// drain idempotent per subtask (see repository.FinalizeSubtaskSlot). It is
+// deliberately NOT part of interfaces.KnowledgeRepository: most test doubles
+// embed that interface as a nil pointer and must keep working through the
+// fallback below.
+type subtaskSlotReleaser interface {
+	FinalizeSubtaskSlot(ctx context.Context, id string, attempt int, slotKey string) (int, bool, error)
+}
+
 // releaseSubtaskSlot releases one finalizing slot on a context detached from
 // the caller's cancellation (see finalizeSubtaskDetached), retrying transient
-// failures within finalizeSubtaskDetachedTimeout.
+// failures within finalizeSubtaskDetachedTimeout. slotKey names the subtask
+// that owns the slot; the concrete repository records it so the same slot can
+// only ever be released once. An empty key keeps the unkeyed legacy release.
 func releaseSubtaskSlot(
-	ctx context.Context, repo interfaces.KnowledgeRepository, knowledgeID string, parseAttempt int,
+	ctx context.Context, repo interfaces.KnowledgeRepository, knowledgeID string, parseAttempt int, slotKey string,
 ) error {
 	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finalizeSubtaskDetachedTimeout)
 	defer cancel()
+	releaser, keyed := repo.(subtaskSlotReleaser)
 	var lastErr error
 	for attempt := 1; attempt <= subtaskSlotReleaseAttempts; attempt++ {
-		_, _, err := repo.FinalizeSubtask(dctx, knowledgeID, parseAttempt)
+		var err error
+		if keyed && slotKey != "" {
+			_, _, err = releaser.FinalizeSubtaskSlot(dctx, knowledgeID, parseAttempt, slotKey)
+		} else {
+			_, _, err = repo.FinalizeSubtask(dctx, knowledgeID, parseAttempt)
+		}
 		if err == nil {
 			return nil
 		}

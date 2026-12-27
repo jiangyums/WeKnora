@@ -48,7 +48,7 @@ func TestFinalizeSubtaskDetachedRetriesTransientFailure(t *testing.T) {
 func TestReleaseSubtaskSlotGivesUpAfterBoundedRetries(t *testing.T) {
 	repo := &flakyFinalizeRepo{failures: subtaskSlotReleaseAttempts + 5}
 
-	err := releaseSubtaskSlot(context.Background(), repo, "k-1", 0)
+	err := releaseSubtaskSlot(context.Background(), repo, "k-1", 0, "summary")
 
 	require.Error(t, err)
 	assert.Equal(t, subtaskSlotReleaseAttempts, repo.calls)
@@ -61,7 +61,7 @@ func TestReleaseSubtaskSlotIgnoresCallerCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	require.NoError(t, releaseSubtaskSlot(ctx, repo, "k-1", 0))
+	require.NoError(t, releaseSubtaskSlot(ctx, repo, "k-1", 0, "summary"))
 	assert.Equal(t, 1, repo.successes)
 }
 
